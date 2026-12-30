@@ -53,7 +53,35 @@
     if (p.free.city && !CITIES[p.free.city]) p.free.city = 'moscow';
     if (p.free.to && !CITIES[p.free.to]) p.free.to = '';
     if (!AIRCRAFT[p.free.aircraft]) p.free.aircraft = 'c172';
+    p.extras = normExtras(p.extras);
     return p;
+  }
+
+  /* дополнения (js/extras.js): паспорт со штампами, оценки посадок, задание дня, достижения */
+  function normExtras(x) {
+    const o = (v) => (v && typeof v === 'object' && !Array.isArray(v) ? v : {});
+    x = o(x);
+    x.stamps = o(x.stamps);      // город → { t — когда первый раз, ac — самолёт, n — сколько посадок, seen }
+    x.land = o(x.land);          // самолёт → лучшая посадка { score, stars, fpm, cross, t, city }
+    x.ach = o(x.ach);            // достижение → когда получено
+    x.cnt = o(x.cnt);            // счётчики: km, intl, ocean, landN, soft, five, center, nightSec, photos, dailyDone
+    x.lm = o(x.lm);              // «город:достопримечательность» → 1 (пролетел рядом)
+    x.daily = o(x.daily);        // { day, id, prog, done, streak, last, ... }
+    return x;
+  }
+  function mergeExtras(a, b, newer) {
+    a = normExtras(a); b = normExtras(b);
+    const x = normExtras(JSON.parse(JSON.stringify(newer === 'b' ? b : a)));
+    for (const k of new Set(Object.keys(a.stamps).concat(Object.keys(b.stamps)))) {
+      const s = a.stamps[k], t = b.stamps[k];
+      if (s && t) { const first = (s.t || 0) <= (t.t || 0) ? s : t; x.stamps[k] = Object.assign({}, first, { n: Math.max(s.n || 0, t.n || 0), seen: !!(s.seen || t.seen) }); }
+      else x.stamps[k] = Object.assign({}, s || t);
+    }
+    for (const k of new Set(Object.keys(a.land).concat(Object.keys(b.land)))) { const s = a.land[k], t = b.land[k]; x.land[k] = Object.assign({}, !t || (s && (s.score || 0) >= (t.score || 0)) ? s : t); }
+    for (const k of new Set(Object.keys(a.ach).concat(Object.keys(b.ach)))) x.ach[k] = Math.min(a.ach[k] || Infinity, b.ach[k] || Infinity);
+    for (const k of new Set(Object.keys(a.cnt).concat(Object.keys(b.cnt)))) x.cnt[k] = Math.max(+a.cnt[k] || 0, +b.cnt[k] || 0);
+    x.lm = Object.assign({}, a.lm, b.lm);
+    return x;
   }
 
   /* ---------- код пилота: JSON → deflate-raw → base64url, с версией и контрольной суммой ---------- */
@@ -69,12 +97,12 @@
     const skins = {};
     for (const [k, v] of Object.entries(p.skins || {})) if (v && v !== 'classic') skins[k] = v;
     return { id: p.id, name: p.name, color: p.color, avatar: p.avatar || '', created: p.created, updated: p.updated, tutorialDone: !!p.tutorialDone, migr2: !!p.migr2,
-      m, log: p.log, settings: p.settings, free: p.free, coins: p.coins || 0, owned: p.owned, skins, planes: p.planes, quiz: p.quiz };
+      m, log: p.log, settings: p.settings, free: p.free, coins: p.coins || 0, owned: p.owned, skins, planes: p.planes, quiz: p.quiz, x: p.extras };
   }
   function unpack(d) {
     if (!d || typeof d !== 'object' || !d.id || typeof d.name !== 'string') throw new Error('В коде нет данных пилота. Скопируйте код ещё раз целиком.');
     const p = { id: String(d.id), name: d.name.slice(0, 24), color: d.color, avatar: d.avatar, created: d.created, updated: d.updated, tutorialDone: !!d.tutorialDone, migr2: !!d.migr2,
-      missions: {}, log: d.log, settings: d.settings, free: d.free, coins: +d.coins || 0, owned: d.owned, skins: d.skins || {}, planes: d.planes, quiz: d.quiz };
+      missions: {}, log: d.log, settings: d.settings, free: d.free, coins: +d.coins || 0, owned: d.owned, skins: d.skins || {}, planes: d.planes, quiz: d.quiz, extras: d.x };
     for (const [id, a] of Object.entries(d.m || {})) if (Array.isArray(a)) p.missions[id] = { stars: clamp(+a[0] || 0, 0, 3), best: +a[1] || 0, attempts: +a[2] || 0, done: !!a[3] };
     return migrate(p);
   }
@@ -222,6 +250,7 @@
         const x = (qa.byKind || {})[k], y = (qb.byKind || {})[k];
         p.quiz.byKind[k] = typeof x === 'number' || typeof y === 'number' ? Math.max(x || 0, y || 0) : (y || x);
       }
+      p.extras = mergeExtras(a.extras, b.extras, newer === b ? 'b' : 'a');
       if (a.yandexId) p.yandexId = a.yandexId;
       return p;
     },

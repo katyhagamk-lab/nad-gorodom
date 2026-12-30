@@ -1,0 +1,110 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no">
+  <title>Над городом — авиасимулятор</title>
+  <link rel="stylesheet" href="css/style.css">
+</head>
+<body>
+  <canvas id="scene"></canvas>
+  <canvas id="panel"></canvas>
+
+  <!-- HUD полёта -->
+  <div id="hud" class="hidden">
+    <div id="obj" class="glass">
+      <div class="obj-head"><span id="obj-title"></span><span id="obj-step"></span></div>
+      <ol id="obj-list"></ol>
+      <div id="obj-text"></div>
+      <div id="obj-extra"></div>
+      <div id="obj-key"></div>
+    </div>
+    <div id="topbar">
+      <button class="tb" data-act="view" title="Вид (C)">◐ <span>Вид</span> <kbd>C</kbd></button>
+      <button class="tb" data-act="map" title="Карта (M)">⌖ <span>Карта</span> <kbd>M</kbd></button>
+      <button class="tb" data-act="help" title="Управление (F1)">? <span>Клавиши</span> <kbd>F1</kbd></button>
+      <button class="tb pause-btn" data-act="pause" title="Пауза (Esc или P)">⏸ <span>Пауза</span> <kbd>Esc</kbd></button>
+    </div>
+    <div id="quiz-timer" title="Через сколько появится задачка"></div>
+    <div id="warn"></div>
+    <div id="coach"></div>
+    <div id="guide" class="hidden"><div class="g-icon"></div><div class="g-body"><div class="g-text"></div><div class="g-extra"></div></div><div class="g-keys"></div></div>
+    <div id="tgt"><div class="tgt-arrow">▲</div><div class="tgt-label"></div></div>
+    <div id="fdata" class="glass">
+      <div class="fd-row big"><label>СКОРОСТЬ</label><b id="hd-spd">0</b><i>уз</i><small id="hd-spd2"></small></div>
+      <div class="fd-row big"><label>ВЫСОТА</label><b id="hd-alt">0</b><i>фт</i><small id="hd-alt2"></small></div>
+      <div class="fd-row"><label>ВЕРТИКАЛЬ</label><b id="hd-vs">0</b><i>фт/мин</i></div>
+      <div class="fd-row"><label>КУРС</label><b id="hd-hdg">000</b><i>°</i></div>
+      <div class="fd-bars">
+        <div class="bar"><label>ГАЗ</label><div class="track"><div id="hd-thr" class="fill"></div></div><span id="hd-thr2"></span></div>
+      </div>
+      <div class="fd-chips"><span id="hd-flaps" class="chip">ЗАКР 0</span><span id="hd-gear" class="chip">ШАССИ</span><span id="hd-brk" class="chip">ТОРМОЗ</span><span id="hd-ap" class="chip">AP</span></div>
+    </div>
+    <div id="att">
+      <div id="att-horizon"></div>
+      <div id="att-plane"></div>
+      <div id="att-input"><i></i></div>
+    </div>
+    <canvas id="minimap"></canvas>
+    <div id="atc" class="glass hidden"><b>📻 Диспетчер</b><span></span></div>
+    <div id="flash"></div>
+    <div id="toast"></div>
+    <div id="crash" class="hidden"></div>
+  </div>
+
+  <!-- меню -->
+  <div id="ui">
+    <div id="menu-bg"></div>
+    <div id="screens"></div>
+  </div>
+
+  <div id="loading" class="hidden">
+    <div class="ld-box">
+      <div class="logo small">НАД ГОРОДОМ</div>
+      <div class="ld-msg" id="ld-msg">Загрузка…</div>
+      <div class="ld-track"><div class="ld-fill" id="ld-fill"></div></div>
+      <div class="ld-tip" id="ld-tip"></div>
+    </div>
+  </div>
+
+  <div id="pause" class="overlay hidden">
+    <div class="modal">
+      <h2>⏸ Пауза</h2>
+      <p class="muted" style="text-align:center;margin:-6px 0 8px">Игра остановлена. Нажмите Esc или «Продолжить».</p>
+      <button class="btn primary" data-act="resume">Продолжить полёт</button>
+      <button class="btn" data-act="restart">Начать заново</button>
+      <button class="btn" data-act="help">Управление</button>
+      <button class="btn" data-act="settings">Настройки</button>
+      <button class="btn ghost" data-act="quit">Выйти в меню</button>
+    </div>
+  </div>
+
+  <div id="help" class="overlay hidden"></div>
+  <div id="map" class="overlay hidden"><canvas id="bigmap"></canvas><div class="map-hint">Карта · M или Esc — закрыть · колёсико — масштаб</div></div>
+
+  <script src="js/vendor/three.min.js"></script>
+  <script src="js/config.js"></script>
+  <script src="js/flight.js"></script>
+  <script src="js/world.js"></script>
+  <script src="js/landmarks.js"></script>
+  <script src="js/models.js"></script>
+  <script src="js/fleet.js"></script>
+  <script src="js/hangar.js"></script>
+  <script src="js/cockpit.js"></script>
+  <script src="js/audio.js"></script>
+  <script src="js/save.js"></script>
+  <script src="js/missions.js"></script>
+  <script src="js/missions_extra.js"></script>
+  <script src="js/missions_cities.js"></script>
+  <script src="data/maps.js"></script>
+  <script src="data/earth.js"></script>
+  <script src="js/globe.js"></script>
+  <script src="js/quiz_data.js"></script>
+  <script src="js/quiz_data2.js"></script>
+  <script src="js/quiz_chess.js"></script>
+  <script src="js/quiz.js"></script>
+  <script src="js/game.js"></script>
+  <script src="js/ui.js"></script>
+  <script src="js/extras.js"></script>
+</body>
+</html>

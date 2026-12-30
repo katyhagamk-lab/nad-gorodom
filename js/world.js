@@ -70,9 +70,32 @@
     void main(){
       #include <logdepthbuf_fragment>
       vec2 p = vW.xz;
-      vec3 col = vec3(0.50, 0.53, 0.42); vec3 m = vec3(0., 0., 0.5);
-      vec2 u = uvIn(rWide, p); float k = inside(u, 0.004);
-      if (k > 0.) { col = mix(col, texture2D(tWide, u).rgb, k); m = mix(m, texture2D(mWide, u).rgb, k); }
+      // Общая карта не обрывается на краю: за границей данных поверхность продолжается
+      // размытым продолжением крайней полосы (вода остаётся водой, земля — землёй того же тона).
+      vec2 sz = rWide.zw - rWide.xy;
+      vec2 u = uvIn(rWide, p);
+      vec2 o = max(max(-u, u - 1.), 0.) * sz;
+      float dOut = length(o);                               // метров за краем карты
+      vec2 qi = min(u, 1. - u) * sz;
+      float dIn = min(qi.x, qi.y);                           // метров до края изнутри
+      float edge = 1. - smoothstep(0., 2200., dIn);          // 0 в глубине карты, 1 на краю и за ним
+      vec3 col; vec3 m; float k;
+      if (edge <= 0.) { col = texture2D(tWide, u).rgb; m = texture2D(mWide, u).rgb; }
+      else {
+        // искривляем продолжение, чтобы берега и кварталы за краем не тянулись прямыми полосами
+        vec2 wv = (vec2(vnoise(p / 2600.), vnoise(p / 2600. + 41.7)) - .5) * 2.;
+        vec2 uc = clamp(u, 0., 1.) + wv * (min(dOut, 12000.) * 0.4 + smoothstep(0., 400., dOut) * 700. + edge * 180.) / sz;
+        float farK = clamp(dOut / 2200., 0., 1.);
+        col = texture2D(tWide, uc, edge * 5.5 + farK * 4.5).rgb;
+        m = texture2D(mWide, uc, edge * 3.0 + farK * 2.0).rgb;
+        if (edge < 1.) { col = mix(texture2D(tWide, u).rgb, col, edge); m = mix(texture2D(mWide, u).rgb, m, edge); }
+        // за краем нет рисунка улиц — добавляем мягкую «мозаику» полей и кварталов
+        float f1 = vnoise(p / 950.), f2 = vnoise(p / 240. + 13.);
+        vec3 pat = col * (0.90 + 0.12 * f1 + 0.08 * f2);
+        pat = mix(pat, pat * vec3(0.80, 0.93, 0.72), smoothstep(0.3, 0.8, wv.x * 0.5 + 0.5) * 0.5);
+        col = mix(col, pat, edge);
+        m.g *= 1. - 0.6 * farK;
+      }
       u = uvIn(rCore, p); k = inside(u, 0.02);
       if (k > 0.) { col = mix(col, texture2D(tCore, u).rgb, k); m = mix(m, texture2D(mCore, u).rgb, k); }
       if (nP > 0.5) { u = uvIn(rP0, p); k = inside(u, 0.03); if (k > 0.) { col = mix(col, texture2D(tP0, u).rgb, k); m = mix(m, texture2D(mP0, u).rgb, k); } }
@@ -87,13 +110,17 @@
       float water = smoothstep(0.35, 0.65, m.r);
       vec3 lit = col * (uSkyCol * 0.55 + uSunCol * max(dot(n, uSunDir), 0.) * 0.95);
       if (water > 0.) {
+        // Вода везде считается одной формулой — в городе, у края карты и за ним.
+        // Рябь видна только вблизи: вдали поверхность ровная, без «зерна» и светлых пятен.
+        float wd = clamp(1. - dist / 6000., 0., 1.);
         vec2 wp = p * 0.06 + vec2(uTime * 0.05, uTime * 0.03);
-        vec3 wn = normalize(vec3((vnoise(wp * 3.) - .5) * 0.12 + (vnoise(wp * 11. + 4.) - .5) * 0.06, 1., (vnoise(wp * 3. + 7.) - .5) * 0.12 + (vnoise(wp * 13. + 2.) - .5) * 0.06));
+        vec3 wn = normalize(vec3(((vnoise(wp * 3.) - .5) * 0.12 + (vnoise(wp * 11. + 4.) - .5) * 0.06) * wd, 1., ((vnoise(wp * 3. + 7.) - .5) * 0.12 + (vnoise(wp * 13. + 2.) - .5) * 0.06) * wd));
         vec3 V = normalize(uCamPos - vW);
-        float fres = 0.04 + 0.96 * pow(1. - max(dot(V, wn), 0.), 5.);
+        float fres = 0.03 + 0.42 * pow(1. - max(dot(V, wn), 0.), 5.);
         vec3 R = reflect(-V, wn);
-        float spec = pow(max(dot(R, uSunDir), 0.), 220.) * 6.0 * (1. - uNight);
-        vec3 deep = pow(vec3(0.10, 0.17, 0.21), vec3(2.2)) * (uSkyCol * 0.6 + uSunCol * 0.4);
+        float spec = pow(max(dot(R, uSunDir), 0.), 220.) * 6.0 * (1. - uNight) * (0.25 + 0.75 * wd);
+        float swell = (vnoise(p / 420. + uTime * 0.02) - .5) * 0.10;
+        vec3 deep = pow(vec3(0.075, 0.185, 0.265), vec3(2.2)) * (1. + swell) * (uSkyCol * 0.6 + uSunCol * 0.4);
         vec3 refl = mix(uFogCol * uFogCol, uSkyCol, clamp(R.y * 2., 0., 1.));
         vec3 wc = mix(deep, refl, fres) + uSunCol * spec;
         lit = mix(lit, wc, water);
@@ -128,7 +155,7 @@
       vec3 emis = vec3(0.);
       vec3 col = base;
       float dist = length(uCamPos - vW);
-      if (style > 0.5 && abs(n.y) < 0.5) {
+      if (style > 0.5 && style < 4.5 && abs(n.y) < 0.5) {
         float fh = style > 2.5 && style < 3.5 ? 3.9 : (style > 3.5 ? 3.4 : 3.3);
         float cw = style > 2.5 && style < 3.5 ? 1.6 : 3.1;
         vec2 cell = vec2(vUV.x / cw, vUV.y / fh);
@@ -166,6 +193,32 @@
         float roofN = vnoise(vW.xz * 0.5) * 0.12 + 0.94;
         col = base * roofN * (uSkyCol * sky * 0.75 + uSunCol * sun * 0.95 + uGroundCol * 0.12);
         if (n.y < 0.5) col = base * (uSkyCol * sky * 0.75 + uSunCol * sun * 0.95 + uGroundCol * 0.15);
+        // Знаковые сооружения (js/landmarks.js): 5 — камень с ночной подсветкой, 6 — светится сам,
+        // 7 — металл и позолота (блик и отражение неба), 8 — стекло без рисунка окон.
+        if (style > 4.5) {
+          col = base * (uSkyCol * sky * 0.75 + uSunCol * sun * 0.95 + uGroundCol * 0.15);
+          if (style > 6.5) {
+            vec3 R = reflect(-V, n);
+            float fres = 0.08 + 0.92 * pow(1. - max(dot(V, n), 0.), 4.);
+            vec3 env = mix(uGroundCol * 0.7, uSkyCol * 1.15, clamp(R.y * 1.5 + 0.5, 0., 1.));
+            float sp = pow(max(dot(R, uSunDir), 0.), style > 7.5 ? 120. : 28.) * (style > 7.5 ? 3.0 : 1.3) * (1. - uNight);
+            if (style > 7.5) {
+              col = mix(base * (uSkyCol * 0.8 + uSunCol * 0.25), env, 0.25 + fres * 0.6);
+              float lit8 = 0.3;
+              if (abs(n.y) < 0.5) {
+                // перекрытия и импосты стеклянного фасада, ночью — освещённые этажи
+                vec2 cell = vec2(vUV.x / 3.4, vUV.y / 3.7); vec2 id = floor(cell); vec2 fc = fract(cell);
+                vec2 fw = fwidth(cell); float aa = clamp(1.0 - max(fw.x, fw.y) * 1.6, 0., 1.);
+                col *= mix(0.95, 0.80 + 0.20 * step(0.12, fc.y) * step(0.07, fc.x), aa);
+                lit8 = mix(0.3, step(0.58, hash12(id + seed * 137.)) * (0.45 + 0.55 * hash12(id + 9.)) * step(0.12, fc.y), aa);
+              }
+              col += uSunCol * sp;
+              emis = vec3(1.0, 0.84, 0.58) * lit8 * 0.75 * uNight;
+            }
+            else { col = mix(col, env * base * 1.6, 0.35) + uSunCol * base * sp; emis = base * vec3(1.0, 0.85, 0.6) * 0.42 * uNight; }
+          } else if (style > 5.5) emis = base * 1.25 * uNight;
+          else emis = base * vec3(1.0, 0.86, 0.66) * 0.36 * uNight;
+        }
       }
       // затенение у земли
       float ao = mix(0.55, 1.0, clamp(vUV.y / 9.0, 0., 1.));
@@ -207,14 +260,14 @@
   /* ---------- небо ---------- */
   const SKY_VS = `varying vec3 vD; void main(){ vD = position; vec4 p = projectionMatrix * modelViewMatrix * vec4(position, 1.); gl_Position = p.xyww; }`;
   const SKY_FS = `
-    uniform vec3 uSunDir; uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uSunCol; uniform float uNight;
+    uniform vec3 uSunDir; uniform vec3 uZenith; uniform vec3 uHorizon; uniform vec3 uSunCol; uniform float uNight; uniform vec3 uFogCol;
     varying vec3 vD;
     float h(vec3 p){ return fract(sin(dot(p, vec3(12.9898, 78.233, 45.164))) * 43758.5453); }
     void main(){
       vec3 d = normalize(vD);
       float t = clamp(d.y, 0., 1.);
       vec3 col = mix(uHorizon, uZenith, pow(t, 0.55));
-      if (d.y < 0.) col = uHorizon * 0.9;
+      col = mix(uFogCol, col, smoothstep(0.0, 0.07, d.y));
       float sd = max(dot(d, uSunDir), 0.);
       col += uSunCol * (pow(sd, 900.) * 18. + pow(sd, 18.) * 0.18 + pow(sd, 4.) * 0.08) * (1. - uNight * 0.85);
       if (uNight > 0.3 && d.y > 0.) {
@@ -276,6 +329,9 @@
       const o = this.data.origin;
       this.kx = Math.cos(o[0] * DEG) * 111320;
       this.kz = 110574;
+      // знаковые сооружения: какие дома из OpenStreetMap и какие мосты заменяются моделями
+      this.lmPlan = null;
+      try { this.lmPlan = window.Landmarks && Landmarks.prepare ? Landmarks.prepare(this, this.cityId) : null; } catch (e) { console.warn('Landmarks.prepare', e); }
       p(0.2, 'Раскладываем землю и воду…');
       await this.buildGround();
       p(0.3, 'Строим кварталы…');
@@ -284,6 +340,8 @@
       this.buildAirports();
       p(0.92, 'Наводим мосты…');
       this.buildBridges();
+      p(0.94, 'Ставим знаменитые здания…');
+      try { this.landmarks = window.Landmarks ? Landmarks.build(this, this.cityId) : null; } catch (e) { console.warn('Landmarks.build', e); this.landmarks = null; }
       p(0.96, 'Зажигаем небо…');
       this.buildSky();
       this.setTime(12);
@@ -302,8 +360,9 @@
     /* ---------- земля ---------- */
     async buildGround() {
       const t = this.tex, d = this.data;
-      const mk = async (src, srgb) => {
-        const img = await loadImage(src);
+      const mk = async (src, rect) => {
+        let img = await loadImage(src);
+        if (rect && SEA_FIX[this.cityId]) img = this.seaFix(img, rect, SEA_FIX[this.cityId]);
         const tx = new THREE.Texture(img);
         tx.flipY = false; // строки картинки идут с севера на юг — как ось Z мира
         tx.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
@@ -311,7 +370,7 @@
         tx.needsUpdate = true;
         return { tx, img };
       };
-      const wide = await mk(t.wide), wideM = await mk(t.wideMask), core = await mk(t.core), coreM = await mk(t.coreMask);
+      const wide = await mk(t.wide), wideM = await mk(t.wideMask, d.wide), core = await mk(t.core), coreM = await mk(t.coreMask, d.core);
       this.wideImg = wide.img;
       const U = Object.assign({}, this.U, {
         tWide: { value: wide.tx }, mWide: { value: wideM.tx }, tCore: { value: core.tx }, mCore: { value: coreM.tx },
@@ -325,15 +384,24 @@
       this.patchMasks = [];
       for (let i = 0; i < Math.min(3, d.patches.length); i++) {
         const pt = d.patches[i];
-        const a = await mk(t.patches[i].img), b = await mk(t.patches[i].mask);
+        const a = await mk(t.patches[i].img), b = await mk(t.patches[i].mask, [pt.x0, pt.z0, pt.x1, pt.z1]);
         U['tP' + i].value = a.tx; U['mP' + i].value = b.tx; U['rP' + i].value = new THREE.Vector4(pt.x0, pt.z0, pt.x1, pt.z1);
         this.patchMasks.push({ rect: [pt.x0, pt.z0, pt.x1, pt.z1], data: this.maskData(b.img) });
       }
       U.nP.value = Math.min(3, d.patches.length);
       this.groundMat = new THREE.ShaderMaterial({ uniforms: U, vertexShader: GROUND_VS, fragmentShader: GROUND_FS });
-      const size = 160000;
-      const geo = new THREE.PlaneGeometry(size, size, 1, 1);
-      geo.rotateX(-Math.PI / 2);
+      const size = 300000;
+      // сетка вместо одного квадрата: у огромных треугольников глубина считается неточно,
+      // и земля «вылезает» поверх самолёта и разметки. Возле камеры ячейки по 250 м, дальше крупнее.
+      const ax = [0]; for (let v = 250; v <= 4000; v += 250) ax.push(v);
+      for (let v = 6000; v < size / 2; v *= 1.5) ax.push(Math.round(v)); ax.push(size / 2);
+      const line = ax.slice(1).reverse().map((v) => -v).concat(ax), N = line.length;
+      const gp = new Float32Array(N * N * 3), gi = [];
+      for (let j = 0; j < N; j++) for (let i = 0; i < N; i++) { const k = (j * N + i) * 3; gp[k] = line[i]; gp[k + 1] = 0; gp[k + 2] = line[j]; }
+      for (let j = 0; j < N - 1; j++) for (let i = 0; i < N - 1; i++) { const q = j * N + i; gi.push(q, q + N, q + 1, q + 1, q + N, q + N + 1); }
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.BufferAttribute(gp, 3));
+      geo.setIndex(gi);
       const mesh = new THREE.Mesh(geo, this.groundMat);
       mesh.frustumCulled = false;
       mesh.renderOrder = -1;
@@ -342,6 +410,50 @@
       // маски воды на CPU (для посадки на воду)
       this.wideMask = { rect: d.wide, data: this.maskData(wideM.img) };
       this.coreMask = { rect: d.core, data: this.maskData(coreM.img) };
+    }
+
+    /* В данных части городов море у края карты не залито (там кончается выгрузка OpenStreetMap):
+       внутри заданного контура всё, что не похоже на сушу с дорогами и аэродромом, считаем водой. */
+    seaFix(img, rect, fix) {
+      const c = document.createElement('canvas');
+      c.width = img.width; c.height = img.height;
+      const g = c.getContext('2d');
+      g.drawImage(img, 0, 0);
+      const poly = fix.poly.map((q) => this.project(q[0], q[1]));
+      const W = c.width, H = c.height, sx = (rect[2] - rect[0]) / W, sz = (rect[3] - rect[1]) / H;
+      let x0 = 1e9, x1 = -1e9, z0 = 1e9, z1 = -1e9;
+      for (const q of poly) { x0 = Math.min(x0, q.x); x1 = Math.max(x1, q.x); z0 = Math.min(z0, q.z); z1 = Math.max(z1, q.z); }
+      const R = Math.max(1, Math.round(fix.close / sx));
+      const px0 = Math.max(0, Math.floor((x0 - rect[0]) / sx) - R), px1 = Math.min(W, Math.ceil((x1 - rect[0]) / sx) + R);
+      const pz0 = Math.max(0, Math.floor((z0 - rect[1]) / sz) - R), pz1 = Math.min(H, Math.ceil((z1 - rect[1]) / sz) + R);
+      const w = px1 - px0, h = pz1 - pz0;
+      if (w <= 0 || h <= 0) return c;
+      const id = g.getImageData(px0, pz0, w, h), d = id.data;
+      let a = new Uint8Array(w * h), b = new Uint8Array(w * h);
+      for (let i = 0; i < w * h; i++) a[i] = (d[i * 4 + 1] > 70 || d[i * 4 + 2] > 70) ? 1 : 0;
+      // «закрытие»: расширяем размеченную сушу и сжимаем обратно, чтобы перроны и рулёжки аэродрома остались сушей
+      const pass = (src, dst, horiz, need) => {
+        const n = horiz ? w : h, m = horiz ? h : w;
+        for (let j = 0; j < m; j++) {
+          let cnt = 0;
+          const at = (i) => (i < 0 || i >= n) ? (need ? 1 : 0) : src[horiz ? j * w + i : i * w + j];
+          for (let i = -R; i <= R; i++) cnt += at(i);
+          for (let i = 0; i < n; i++) {
+            dst[horiz ? j * w + i : i * w + j] = need ? (cnt === 2 * R + 1 ? 1 : 0) : (cnt > 0 ? 1 : 0);
+            cnt += at(i + R + 1) - at(i - R);
+          }
+        }
+      };
+      pass(a, b, true, false); pass(b, a, false, false); pass(a, b, true, true); pass(b, a, false, true);
+      const inPoly = (x, z) => { let ins = false; for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) { const pi = poly[i], pj = poly[j]; if ((pi.z > z) !== (pj.z > z) && x < (pj.x - pi.x) * (z - pi.z) / (pj.z - pi.z) + pi.x) ins = !ins; } return ins; };
+      for (let j = 0; j < h; j++) for (let i = 0; i < w; i++) {
+        const k = j * w + i;
+        if (a[k] || d[k * 4] > 140) continue;
+        if (!inPoly(rect[0] + (px0 + i + 0.5) * sx, rect[1] + (pz0 + j + 0.5) * sz)) continue;
+        d[k * 4] = 255; d[k * 4 + 1] = 0; d[k * 4 + 2] = 0;
+      }
+      g.putImageData(id, px0, pz0);
+      return c;
     }
 
     maskData(img) {
@@ -397,6 +509,7 @@
       let ri = 0, pi = 0;
       const cx = ch.cx, cz = ch.cz;
       const isMos = this.cityId === 'moscow';
+      const skipB = this.lmPlan && this.lmPlan.skipBuilding;
       for (let b = 0; b < ch.n; b++) {
         const o = b * 14;
         const f0 = meta[o];
@@ -414,6 +527,7 @@
           for (let j = 0; j < n; j++) { arr[j * 2] = pts[pi++] / 4 + cx; arr[j * 2 + 1] = pts[pi++] / 4 + cz; }
           ringsXZ.push(arr);
         }
+        if (skipB) { const r0 = ringsXZ[0], n0 = r0.length / 2; let mx = 0, mz = 0; for (let j = 0; j < n0; j++) { mx += r0[j * 2]; mz += r0[j * 2 + 1]; } if (skipB(mx / n0, mz / n0, h, minh)) continue; }
         // площадь основания — для деления на «крупные» и «мелкие» дома
         { const r0 = ringsXZ[0]; let A = 0; const n0 = r0.length / 2; for (let j = 0; j < n0; j++) { const j2 = (j + 1) % n0; A += r0[j * 2] * r0[j2 * 2 + 1] - r0[j2 * 2] * r0[j * 2 + 1]; }
           const T = (h >= 22 || Math.abs(A) / 2 >= 900) ? BIG : SMALL; pos = T.pos; nor = T.nor; col = T.col; uvw = T.uvw; }
@@ -537,14 +651,21 @@
 
     /* высота препятствия в точке (крыша здания) */
     obstacleAt(x, z, y) {
-      const l = this.grid.get(Math.floor(x / 100) * 100003 + Math.floor(z / 100));
-      if (!l) return 0;
+      const l = this.grid.get(Math.floor(x / 100) * 100003 + Math.floor(z / 100)) || NO_BLD;
       let best = 0;
       for (const id of l) {
         const b = this.blds[id];
         if (x < b.x0 || x > b.x1 || z < b.z0 || z > b.z1 || b.top <= best) continue;
         if (y !== undefined && (y > b.top || y < b.minh)) continue;
         if (pipF(x, z, b.r)) best = b.top;
+      }
+      const lc = this.landmarks && this.landmarks.colliders;
+      if (lc) for (let i = 0; i < lc.length; i++) {
+        const c = lc[i];
+        if (c.top <= best || (y !== undefined && (y > c.top || y < c.min))) continue;
+        const dx = x - c.x, dz = z - c.z;
+        if (c.r !== undefined) { if (dx * dx + dz * dz < c.r * c.r) best = c.top; }
+        else if (Math.abs(dx * c.cos + dz * c.sin) < c.hw && Math.abs(dz * c.cos - dx * c.sin) < c.hd) best = c.top;
       }
       return best;
     }
@@ -775,6 +896,7 @@
       for (const br of this.data.bridges) {
         const p = br.p;
         if (p.length < 2) continue;
+        if (this.lmPlan && this.lmPlan.skipBridge && this.lmPlan.skipBridge(br)) continue;
         let L = 0; const acc = [0];
         for (let i = 1; i < p.length; i++) { L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); acc.push(L); }
         let wet = 0;
@@ -832,7 +954,7 @@
     /* ---------- небо и облака ---------- */
     buildSky() {
       this.skyU = {
-        uSunDir: this.U.uSunDir, uSunCol: this.U.uSunCol, uNight: this.U.uNight,
+        uSunDir: this.U.uSunDir, uSunCol: this.U.uSunCol, uNight: this.U.uNight, uFogCol: this.U.uFogCol,
         uZenith: { value: new THREE.Color(0.25, 0.45, 0.8) }, uHorizon: { value: new THREE.Color(0.7, 0.8, 0.9) },
       };
       const sky = new THREE.Mesh(new THREE.SphereGeometry(1000, 32, 16), new THREE.ShaderMaterial({ uniforms: this.skyU, vertexShader: SKY_VS, fragmentShader: SKY_FS, side: THREE.BackSide, depthWrite: false }));
@@ -936,6 +1058,8 @@
         }
         colA.needsUpdate = true;
       }
+      this.groundMesh.position.set(Math.round(camera.position.x / 2000) * 2000, 0, Math.round(camera.position.z / 2000) * 2000);
+      if (this.landmarks) this.landmarks.update(dt, camera, this);
       // дальность прорисовки
       const dd = this.settings.drawDistance || 22000;
       const cx = camera.position.x, cz = camera.position.z;
@@ -974,10 +1098,17 @@
     }
 
     dispose() {
+      if (this.landmarks) { try { this.landmarks.dispose(); } catch (e) {} this.landmarks = null; }
       this.scene.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) { (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { for (const k in m.uniforms || {}) { const v = m.uniforms[k].value; if (v && v.isTexture) v.dispose(); } m.dispose(); }); } });
       while (this.scene.children.length) this.scene.remove(this.scene.children[0]);
     }
   }
+
+  const NO_BLD = [];
+  /* Где у края карты не залито море (контур в широте и долготе; close — метров «закрытия» суши). */
+  const SEA_FIX = {
+    tokyo: { close: 460, poly: [[35.5722, 139.7545], [35.5722, 139.97], [35.50, 139.97], [35.50, 139.8075], [35.5196, 139.7985], [35.5274, 139.7858], [35.5447, 139.7545]] },
+  };
 
   function pipF(x, z, r) {
     let inside = false;

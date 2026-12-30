@@ -152,7 +152,10 @@
     if (skin.pattern === 'galaxy') for (let i = 0; i < 260; i++) { g.fillStyle = '#ffffff'; g.fillRect(R() * W, R() * H, 1.5, 1.5); }
     const t = new THREE.CanvasTexture(c); t.encoding = THREE.sRGBEncoding; return t;
   }
+  /* свои текстуры фюзеляжа для новых самолётов: LIVERIES[id] = (skin) => THREE.CanvasTexture */
+  const LIVERIES = {};
   function liveryTexture(kind, skin) {
+    if (LIVERIES[kind]) return LIVERIES[kind](skin);
     const c = document.createElement('canvas'); c.width = 1024; c.height = 512;
     const g = c.getContext('2d');
     const H = 512, W = 1024;
@@ -653,8 +656,9 @@
       this.ac = ac;
       this.scene = scene;
       this.fx = new CrashFX(scene);
-      const B = { c172: buildC172, a320: buildA320, shmel: buildShmel, strizh: buildStrizh, kometa: buildKometa }[ac.def.id] || buildC172;
+      const B = PLANE_BUILDERS[ac.def.id] || (ac.def.kind === 'jet' ? buildA320 : buildC172);
       const b = B({ skin });
+      if (!b.parts) b.parts = {};
       this.root = b.root; this.parts = b.parts; this.kind = b.kind;
       scene.add(this.root);
       this.shadow = shadowBlob();
@@ -673,27 +677,29 @@
       const s = ac.surf;
       const fl = ac.flaps / (ac.def.flaps.deg.length - 1);
       const R = (o, ax, v) => { if (o) o.rotation[ax] = v; };
-      const prop = this.kind === 'c172' || this.kind === 'shmel';
+      const prop = ac.def.kind === 'prop';
       R(P.aR, 'x', s.a * 0.35); R(P.aL, 'x', -s.a * 0.35);
       R(P.elev, 'x', -s.e * 0.4); R(P.elR, 'x', -s.e * 0.35); R(P.elL, 'x', -s.e * 0.35);
       R(P.rud, 'y', -s.r * 0.4); R(P.rud2, 'y', -s.r * 0.4);
       const fd = prop ? ac.flaps * (ac.def.flaps.deg[1] || 10) * DEG : fl * 0.7;
       R(P.fR, 'x', fd); R(P.fL, 'x', fd); R(P.fR2, 'x', fd); R(P.fL2, 'x', fd);
-      if (this.kind === 'a320') { P.fR.position.y = -0.95 - fl * 0.25; P.fL.position.y = P.fR.position.y; }
+      if (this.kind === 'a320' && P.fR && P.fL) { P.fR.position.y = -0.95 - fl * 0.25; P.fL.position.y = P.fR.position.y; }
       R(P.spR, 'x', -ac.spoilerPos * 0.8); R(P.spL, 'x', -ac.spoilerPos * 0.8);
       if (P.prop) {
         const rpm = ac.engines[0].rpm;
         this.propAng += rpm / 60 * Math.PI * 2 * dt;
         P.prop.rotation.z = this.propAng;
-        P.blade.visible = rpm < 900;
-        P.disc.material.opacity = rpm > 400 ? clamp(rpm / 2600, 0.06, 0.16) : 0;
+        if (P.blade) P.blade.visible = rpm < 900;
+        if (P.disc) P.disc.material.opacity = rpm > 400 ? clamp(rpm / 2600, 0.06, 0.16) : 0;
       }
-      if (P.fans) ac.engines.forEach((e, i) => { if (P.fans[i]) P.fans[i].rotation.z += e.n1 / 100 * 60 * dt; });
-      if (P.gearL && !ac.def.gearFixed) {
+      /* вентиляторов на модели может быть больше, чем двигателей в физике (3 и 4 мотора): крутим все */
+      if (P.fans) { const ne = ac.engines.length; P.fans.forEach((f, i) => { const e = ac.engines[i % ne]; if (f && e) f.rotation.z += e.n1 / 100 * 60 * dt; }); }
+      if (P.gearL && P.gearR && P.gearN && !ac.def.gearFixed) {
         const g = ac.gearPos;
         P.gearL.rotation.z = (1 - g) * -1.5; P.gearR.rotation.z = (1 - g) * 1.5; P.gearN.rotation.x = (1 - g) * -1.6;
         P.gearL.visible = P.gearR.visible = P.gearN.visible = g > 0.03;
       }
+      if (P.tick) P.tick(ac, dt, this);
       if (P.flames) {
         P.flames.forEach((f, i) => {
           const e = ac.engines[Math.min(ac.engines.length - 1, Math.floor(i / (P.flames.length / ac.engines.length)))];
@@ -709,16 +715,19 @@
       const sys = ac.sys, pw = ac.powered();
       const strobe = (this.t % 1.2) < 0.06 || ((this.t % 1.2) > 0.15 && (this.t % 1.2) < 0.2);
       const beacon = (this.t % 1.0) < 0.12;
-      P.navL.visible = P.navR.visible = P.navT.visible = sys.nav && pw;
-      P.beacon.visible = sys.beacon && pw && beacon; if (P.beacon2) P.beacon2.visible = P.beacon.visible;
-      P.strobeL.visible = P.strobeR.visible = sys.strobe && pw && strobe; if (P.strobeT) P.strobeT.visible = P.strobeL.visible;
-      P.land.visible = sys.landing && pw; if (P.land2) P.land2.visible = P.land.visible;
-      // вид из кабины: прячем фюзеляж
-      for (const m of P.eyeHide) m.visible = !cockpitView;
-      if (this.kind === 'a320' && cockpitView) this.root.visible = false; else this.root.visible = true;
-      // тень
+      const vis = (o, v) => { if (o) o.visible = !!v; };
+      const navOn = sys.nav && pw, bcnOn = sys.beacon && pw && beacon, strOn = sys.strobe && pw && strobe, landOn = sys.landing && pw;
+      vis(P.navL, navOn); vis(P.navR, navOn); vis(P.navT, navOn);
+      vis(P.beacon, bcnOn); vis(P.beacon2, bcnOn);
+      vis(P.strobeL, strOn); vis(P.strobeR, strOn); vis(P.strobeT, strOn);
+      vis(P.land, landOn); vis(P.land2, landOn);
+      // вид из кабины: прячем фюзеляж; у больших самолётов (размах больше 20 м) — всю модель
+      const span = ac.def.b || 11;
+      if (P.eyeHide) for (const m of P.eyeHide) m.visible = !cockpitView;
+      this.root.visible = !(cockpitView && span > 20);
+      // тень — по размаху крыла
       const h = Math.max(0, ac.p.y);
-      const sz = (this.kind === 'a320' ? 38 : 12) * (1 + h / 60);
+      const sz = span * 1.08 * (1 + h / 60);
       this.shadow.visible = h < 250;
       this.shadow.position.set(ac.p.x + 0, 0.08, ac.p.z);
       this.shadow.scale.set(sz, 1, sz);
@@ -729,6 +738,22 @@
     dispose(scene) { this.fx.dispose(); scene.remove(this.root); scene.remove(this.shadow); }
   }
 
+  /* реестр конструкторов моделей: id самолёта → функция({ skin }) → { root, parts, kind }.
+     Новые самолёты добавляет js/fleet.js. */
+  const PLANE_BUILDERS = { c172: buildC172, a320: buildA320, shmel: buildShmel, strizh: buildStrizh, kometa: buildKometa };
+  window.PLANE_BUILDERS = PLANE_BUILDERS;
+  window.buildPlane = (id, skinId) => {
+    const def = typeof AIRCRAFT !== 'undefined' ? AIRCRAFT[id] : null;
+    const B = PLANE_BUILDERS[id] || (def && def.kind === 'jet' ? buildA320 : buildC172);
+    const b = B({ skin: skinId });
+    if (!b.parts) b.parts = {};
+    return b;
+  };
+  window.ModelKit = {
+    M, WHITE, GLASS, DARK, GREY, RUBBER, lathe, wingGeo, mirror, lightSprite, wheel, bandFill, rngFrom, paintPattern, glowMap,
+    liveryTexture, wingTexture, liveryMat, wingMat, skinOf, solid, splitLathe, navLights, flame, gearSet, shadowBlob, LIVERIES,
+  };
   window.PlaneModel = PlaneModel;
+  /* kind: 'c172' | 'a320' | 'jet' или id самолёта из js/fleet.js (у него своя текстура с окнами) */
   window.liveryPreview = (kind, id) => liveryTexture(kind, skinOf(id)).image;
 })();

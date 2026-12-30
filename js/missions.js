@@ -14,7 +14,15 @@
     stall: (o = {}) => ({ kind: 'stall', text: o.text || 'Свалите самолёт и выведите его', ...o }),
     ditch: (o = {}) => ({ kind: 'ditch', text: o.text || 'Приводнитесь на реку', ...o }),
     wait: (text, secs, o = {}) => ({ kind: 'wait', text, secs, ...o }),
+    /* Перелёт в другой город. Шаг идёт, пока самолёт набирает высоту minAlt (футы над землёй; по умолчанию 8000 для реактивных и 3000 для винтовых).
+       Потом игра показывает глобус, загружает город toCityId и ставит тот же самолёт на заход по arrive
+       (как start миссии: { type: 'final', icao, rwy, dist, alt, speed, flaps, gear }). Дальше миссия идёт со следующего шага.
+       Необязательно: hours — местное время в городе прилёта (иначе считается по часовым поясам), weather — погода в городе прилёта. */
+    cruise: (to, o = {}) => ({ kind: 'cruise', to, text: o.text || ('Наберите высоту — и самолёт полетит в город ' + cityTitle(to)), ...o }),
   };
+  const cityTitle = (id) => (typeof CITIES !== 'undefined' && CITIES[id] ? CITIES[id].name : id);
+  /* высота начала перелёта, футы над землёй */
+  const cruiseMinAlt = (def, step) => (step && step.minAlt) || (def.kind === 'jet' ? 8000 : 3000);
   const LM = (id) => ({ lm: id });
   const RW = (icao, id, along, cross = 0) => ({ rwy: { icao, id, along, cross } });
   const LL = (lat, lon) => ({ lat, lon });
@@ -834,9 +842,10 @@
   ];
 
   /* короткие подписи шагов для списка задач */
-  MISSIONS.forEach((m) => m.steps.forEach((st) => {
+  const labelSteps = (m) => m.steps.forEach((st) => {
     if (st.short) return;
     if (st.kind === 'reach') st.short = st.label;
+    else if (st.kind === 'cruise') st.short = 'Перелёт: ' + cityTitle(st.to);
     else if (st.kind === 'orbit') st.short = 'Круг: ' + st.label;
     else if (st.kind === 'land') st.short = 'Посадка: полоса ' + st.rwy;
     else if (st.kind === 'takeoff') st.short = 'Взлёт';
@@ -844,7 +853,8 @@
     else if (st.kind === 'stall') st.short = 'Сваливание и вывод';
     else if (st.kind === 'ditch') st.short = 'Приводнение';
     else { const t = st.text.split(/[.!:]/)[0]; st.short = t.length > 48 ? t.slice(0, 46) + '…' : t; }
-  }));
+  });
+  MISSIONS.forEach(labelSteps);
 
   /* награда в монетах */
   function missionCoins(m, stars) { return Math.round((60 + m.chapter * 15) * (m.exam ? 2 : 1) + stars * 20); }
@@ -858,6 +868,7 @@
       this.vars = {}; this.dist = 0; this.done = false;
       this.limitT = {};
       this.firedEvents = new Set();
+      labelSteps(def); // миссии из других файлов добавляются позже — подписи шагов делаем при запуске
     }
     get ctx() { return this; }
     get ac() { return this.game.ac; }
@@ -867,7 +878,12 @@
 
     resolve(target, altFt) {
       const W = this.world;
-      if (target.lm) { const l = LANDMARKS[this.def.city][target.lm]; const p = W.project(l.lat, l.lon); return { x: p.x, z: p.z, h: l.h }; }
+      if (target.lm) {
+        // после перелёта ориентиры берём из города, в котором сейчас находимся
+        const l = (LANDMARKS[W.cityId] || {})[target.lm] || (LANDMARKS[this.def.city] || {})[target.lm];
+        if (!l) return { x: 0, z: 0 };
+        const p = W.project(l.lat, l.lon); return { x: p.x, z: p.z, h: l.h };
+      }
       if (target.lat !== undefined) { const p = W.project(target.lat, target.lon); return { x: p.x, z: p.z }; }
       if (target.rwy) {
         const r = target.rwy; const e = W.findRunway(r.icao, r.id);
@@ -896,6 +912,9 @@
         s._e = e;
         if (e) this.game.setTarget({ x: e.x, z: e.z, y: 0, label: 'ВПП ' + s.rwy, ring: false, runway: e });
         this.vars.landPhase = 'air';
+      } else if (s.kind === 'cruise') {
+        this.game.setTarget(null);
+        this.vars.cruising = false;
       } else if (s.kind === 'stall') {
         this.vars.stallStartAlt = this.ac.altFt; this.vars.stalled = false; this.vars.minAlt = 1e9;
       } else if (s.kind !== 'takeoff') {
@@ -909,6 +928,15 @@
       this.game.audio.chime();
       if (this.step >= this.def.steps.length) { this.finish(true); return; }
       this.enterStep();
+    }
+
+    /* вызывается игрой после смены города: мир уже новый, самолёт на заходе */
+    afterCruise() {
+      const v = this.vars;
+      v.cruising = false; v.rwEnd = null; v.td = null; v.tdAlong = undefined; v.along = undefined; v.cross = undefined; v.gsErr = undefined; v.maxCross = 0; v.vrSaid = false;
+      this.limitT = {};
+      if (this.done) return;
+      this.nextStep();
     }
 
     penal(points, reason) {
@@ -1061,6 +1089,17 @@
           return false;
         }
         case 'land': return this.updateLanding(s, dt);
+        case 'cruise': {
+          if (ac.onGround || this.vars.cruising) return false;
+          const need = cruiseMinAlt(ac.def, s);
+          this.vars.cruiseNeed = need;
+          if (ac.agl * FT < need) return false;
+          // высота набрана: дальше игра сама показывает глобус, меняет город и зовёт afterCruise()
+          if (!this.game.beginCruise) return true;
+          if (this.game.beginCruise(s.to, s, () => this.afterCruise())) this.vars.cruising = true;
+          else return true; // лететь некуда (тот же город) — просто идём дальше
+          return false;
+        }
         case 'ditch': {
           if (ac.ditched) {
             const d = ac.ditched;
@@ -1140,6 +1179,7 @@
       if (s.kind === 'reach' && this.vars.dist !== undefined) extra = (this.vars.dist / 1852).toFixed(1) + ' NM · ' + Math.round(this.vars.dist / 1000 * 10) / 10 + ' км' + (s.alt ? ` · высота ${s.alt[0]}–${s.alt[1]} фт` : '');
       if (s.kind === 'orbit') extra = Math.round(this.vars.orbitDeg || 0) + '° из ' + s.deg + '°' + (s.alt ? ` · высота ${s.alt[0]}–${s.alt[1]} фт` : '');
       if (s.kind === 'hold' && this.vars.holdLeft !== undefined) extra = 'Осталось ' + Math.ceil(this.vars.holdLeft) + ' с' + (s.alt ? ' · цель ' + s.alt + ' фт' : '') + (s.hdgMag !== undefined ? ' · курс ' + s.hdgMag + '°' : '') + (s.hdg !== undefined ? ' · курс ' + s.hdg + '°' : '');
+      if (s.kind === 'cruise') { const need = cruiseMinAlt(ac.def, s); extra = ac.onGround ? 'Сначала взлетите' : 'Высота над землёй: ' + Math.round(ac.agl * FT / 10) * 10 + ' из ' + need + ' фт'; }
       if (s.kind === 'climb') extra = 'Цель: ' + s.alt + ' фт' + (s.spd ? ` · скорость ${s.spd[0]}–${s.spd[1]} уз` : '');
       if (s.kind === 'land' && this.vars.along !== undefined && this.vars.along < 0) extra = 'До торца ' + (-this.vars.along / 1852).toFixed(1) + ' NM';
       if (s.kind === 'action' && s.track === 'taxi') extra = Math.round(this.dist) + ' / 400 м';
@@ -1147,7 +1187,7 @@
     }
   }
 
-  window.MissionKit = { O, LM, RW, LL, K, clearDay };
+  window.MissionKit = { O, LM, RW, LL, K, clearDay, cruiseMinAlt };
   window.CHAPTERS = CHAPTERS;
   window.MISSIONS = MISSIONS;
   window.MissionRun = MissionRun;

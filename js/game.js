@@ -115,6 +115,7 @@
         case 'KeyH': if (g.panel) { g.panel.visible = !g.panel.visible; g.flash(g.panel.visible ? 'Панель показана' : 'Панель скрыта (H)'); } break;
         case 'KeyM': g.ui.toggleMap(); break;
         case 'KeyN': g.tuneNext(); break;
+        case 'KeyJ': g.requestCruise(); break;
         case 'Slash': if (ac.def.spoilers) { c.spoilerArm = !c.spoilerArm; c.spoilers = 0; g.flash('Интерцепторы: ' + (c.spoilerArm ? 'ARM' : 'убраны')); } break;
         case 'Period': if (ac.def.spoilers) { c.spoilers = c.spoilers > 0 ? 0 : 0.5; g.flash('Воздушный тормоз: ' + (c.spoilers ? 'выпущен' : 'убран')); } break;
         default: break;
@@ -225,37 +226,27 @@
 
     /* ---------- запуск полёта ---------- */
     async startFlight(cfg) {
-      // cfg: { mission?, city, aircraft, start, hours, weather }
+      // cfg: { mission?, city, aircraft, start, hours, weather, to?, arrive? }
+      //   to — город прилёта для свободного перелёта (клавиша J после набора высоты), arrive — заход в городе прилёта (как start)
+      if (cfg._origin) cfg = cfg._origin; // «Начать заново» после перелёта возвращает в город вылета
+      this.cancelTransit();
       this.ui.showLoading(true);
       this.flying = false; this.paused = false;
       const city = cfg.city;
-      if (!this.world || this.world.cityId !== city) {
-        if (this.world) { this.world.dispose(); this.world = null; }
-        this.scene = new THREE.Scene();
-        this.scene.add(this.hemi); this.scene.add(this.sun); this.scene.add(this.sun.target);
-        const w = new World(this.renderer, this.scene, city, this.settings);
-        try {
-          await w.load((f, msg) => this.ui.loading(f, msg));
-        } catch (e) {
-          this.ui.showLoading(false);
-          this.ui.error('Не удалось загрузить карту: ' + e.message);
-          return;
-        }
-        this.world = w;
-        this.buildTargetVisuals();
+      try {
+        await this.loadWorld(city, (f, msg) => this.ui.loading(f, msg));
+      } catch (e) {
+        this.ui.showLoading(false);
+        this.ui.error('Не удалось загрузить карту: ' + e.message);
+        return;
       }
-      this.world.settings = this.settings;
       // самолёт
       if (this.model) this.model.dispose(this.scene);
       const def = AIRCRAFT[cfg.aircraft];
       this.ac = new Aircraft(def, this.settings);
       const st = this.resolveStart(cfg.start, def);
       this.ac.reset(Object.assign(st, { magVar: CITIES[city].magVar, elev: CITIES[city].elev }));
-      if (st.flapsSet !== undefined) { this.ac.flaps = st.flapsSet; }
-      if (cfg.start.cold) this.coldAndDark();
-      if (cfg.start.ap) { Object.assign(this.ac.ap, { master: true, athr: true, lat: 'HDG', vert: 'ALT', hdg: Math.round(this.ac.headingMag), alt: Math.round(this.ac.altFt / 100) * 100, spd: Math.round(this.ac.ias * KT) }); this.ac.ctrl.throttle = 0.89; }
-      if (cfg.start.athr) { this.ac.ap.athr = true; this.ac.ap.spd = Math.round(this.ac.ias * KT); }
-      if (def.spoilers && st.onGround) this.ac.ctrl.spoilerArm = true;
+      this.applyStartExtras(cfg.start, st);
       const prof = Save.current();
       this.model = new PlaneModel(this.scene, this.ac, prof && prof.skins ? prof.skins[def.id] : 'classic');
       // панель
@@ -264,18 +255,8 @@
       this.panel.layout();
       // мир
       this.world.setTime(cfg.hours ?? 12);
-      const wx = cfg.weather || { vis: 30000, cover: 0.2, base: 1500, wind: [0, 0] };
-      this.world.setWeather(wx);
-      this.weather = wx;
-      this.gustState = new THREE.Vector3();
-      const [wd, ws] = wx.wind || [0, 0];
-      this.windBase = new THREE.Vector3(-Math.sin(wd * DEG), 0, Math.cos(wd * DEG)).multiplyScalar(ws / KT);
-      this.windInfo = { dir: wd, kt: ws };
-      this.comFreq = city === 'nyc' ? '118.700' : '120.700';
-      // ILS
-      this.ilsList = [];
-      for (const A of Object.values(this.world.airports)) for (const e of Object.values(A.ends)) if (e.ils.freq) this.ilsList.push(e);
-      this.navEnd = null; this.navFreq = 0; this.navLabel = '—';
+      this.applyWeather(cfg.weather || { vis: 30000, cover: 0.2, base: 1500, wind: [0, 0] });
+      this.setupCityRadio();
       // миссия
       this.mission = cfg.mission ? new MissionRun(cfg.mission, this) : null;
       this.cfg = cfg;
@@ -302,6 +283,334 @@
       if (!cfg.mission && st.onGround) { const e = this.world.nearestRunwayEnd(this.ac.p.x, this.ac.p.z, this.ac.headingTrue); if (e) this.tuneTo(e); }
       Save.gameplay(true);
       this.audio.init();
+      this.last = performance.now();
+    }
+
+    /* Загрузить город (если он ещё не загружен): новая сцена, свет, маркер цели. Бросает ошибку, если карта не загрузилась. */
+    async loadWorld(city, progress) {
+      if (!this.world || this.world.cityId !== city) {
+        if (this.world) { this.world.dispose(); this.world = null; }
+        this.scene = new THREE.Scene();
+        this.scene.add(this.hemi); this.scene.add(this.sun); this.scene.add(this.sun.target);
+        const w = new World(this.renderer, this.scene, city, this.settings);
+        await w.load(progress || (() => {}));
+        this.world = w;
+        this.buildTargetVisuals();
+      }
+      this.world.settings = this.settings;
+    }
+
+    /* особенности старта: холодная кабина, автопилот, автомат тяги */
+    applyStartExtras(s, st) {
+      const ac = this.ac;
+      if (st.flapsSet !== undefined) { ac.flaps = st.flapsSet; }
+      if (s.cold) this.coldAndDark();
+      if (s.ap) { Object.assign(ac.ap, { master: true, athr: true, lat: 'HDG', vert: 'ALT', hdg: Math.round(ac.headingMag), alt: Math.round(ac.altFt / 100) * 100, spd: Math.round(ac.ias * KT) }); ac.ctrl.throttle = 0.89; }
+      if (s.athr) { ac.ap.athr = true; ac.ap.spd = Math.round(ac.ias * KT); }
+      if (ac.def.spoilers && st.onGround) ac.ctrl.spoilerArm = true;
+    }
+
+    applyWeather(wx) {
+      this.world.setWeather(wx);
+      this.weather = wx;
+      this.gustState = new THREE.Vector3();
+      const [wd, ws] = wx.wind || [0, 0];
+      this.windBase = new THREE.Vector3(-Math.sin(wd * DEG), 0, Math.cos(wd * DEG)).multiplyScalar(ws / KT);
+      this.windInfo = { dir: wd, kt: ws };
+    }
+
+    /* радио и список ILS города, в котором сейчас самолёт */
+    setupCityRadio() {
+      this.comFreq = this.world.cityId === 'nyc' ? '118.700' : '120.700';
+      this.ilsList = [];
+      for (const A of Object.values(this.world.airports)) for (const e of Object.values(A.ends)) if (e.ils.freq) this.ilsList.push(e);
+      this.navEnd = null; this.navFreq = 0; this.navLabel = '—';
+    }
+
+    /* ---------- перелёт между городами ---------- */
+
+    /* высота (футы над землёй), с которой можно начинать перелёт */
+    cruiseMinAlt(step) { return (step && step.minAlt) || (this.ac.def.kind === 'jet' ? 8000 : 3000); }
+
+    /* заход по умолчанию в загруженном городе: самая длинная полоса, причём с той стороны, где посадочная прямая лежит внутри карты */
+    defaultArrive(def) {
+      const jet = def.kind === 'jet', maxF = def.flaps.deg.length - 1;
+      const dist = jet ? 8 : 4, d = dist * 1852;
+      const r = this.world.data.wide;
+      let best = null, bs = -1e9;
+      for (const A of Object.values(this.world.airports)) for (const e of Object.values(A.ends)) {
+        if (!e.ident) continue;
+        const x = e.x - e.ux * d, z = e.z - e.uz * d;
+        const inside = x > r[0] + 500 && x < r[2] - 500 && z > r[1] + 500 && z < r[3] - 500;
+        const score = e.len + (inside ? 1e5 : 0) - Math.hypot(x, z) * 0.02; // при прочих равных — заход со стороны города
+        if (score > bs) { bs = score; best = e; }
+      }
+      const elevFt = CITIES[this.world.cityId].elev * FT;
+      return {
+        type: 'final', icao: best ? best.icao : '', rwy: best ? best.ident : '', dist,
+        alt: Math.round((elevFt + (jet ? 2300 : 1200)) / 100) * 100, speed: def.v.app + (jet ? 15 : 5), flaps: jet ? Math.max(0, maxF - 1) : Math.min(2, maxF), gear: true,
+      };
+    }
+
+    /* местное время в городе прилёта: время вылета + время в пути + разница часовых поясов */
+    arrivalHours(from, to) {
+      const G = window.Globe;
+      const dep = (this.world ? this.world.hours : 12) + this.flightTime / 3600;
+      const fly = G && G.flightHours ? G.flightHours(from, to, this.ac.def) : 2;
+      const dz = (CITIES[to].tz || 0) - (CITIES[from].tz || 0);
+      return (((dep + fly + dz) % 24) + 24) % 24;
+    }
+
+    /* Перенести ТОТ ЖЕ самолёт в другой город: топливо, системы и отказы сохраняются, двигатели работают.
+       start — как start миссии, обычно { type: 'final', icao, rwy, dist, alt, speed, flaps, gear }; без него — заход на самую длинную полосу.
+       opts: { hours — местное время в новом городе, weather, progress(f, msg), quiet — не показывать экран загрузки }.
+       Возвращает Promise<boolean>. Миссию не трогает (шаг миссии двигает перелёт, см. beginCruise). */
+    async switchCity(cityId, start, opts = {}) {
+      if (!CITIES[cityId] || !this.ac) return false;
+      const wasFlying = this.flying;
+      const from = this.world ? this.world.cityId : null;
+      const hours = opts.hours ?? (from && from !== cityId ? this.arrivalHours(from, cityId) : (this.world ? this.world.hours : 12));
+      this.flying = false;
+      if (!opts.quiet) this.ui.showLoading(true);
+      const oldScene = this.scene;
+      try {
+        await this.loadWorld(cityId, opts.progress || ((f, msg) => this.ui.loading(f, msg)));
+      } catch (e) {
+        if (!opts.quiet) this.ui.showLoading(false);
+        this.loadError = e;
+        return false;
+      }
+      const ac = this.ac, def = ac.def;
+      // самолёт: новое место, прежнее состояние
+      const keep = { fuel: ac.fuel, sys: Object.assign({}, ac.sys), eng: ac.engines.map((e) => ({ failed: e.failed, fire: e.fire })), stats: ac.stats };
+      const s = Object.assign({ type: 'final' }, start || this.defaultArrive(def));
+      const st = this.resolveStart(s, def);
+      ac.reset(Object.assign(st, { magVar: CITIES[cityId].magVar, elev: CITIES[cityId].elev, engineOn: true }));
+      ac.prevV = null; // иначе скачок скорости при переносе посчитается как огромная перегрузка
+      ac.fuel = keep.fuel;
+      Object.assign(ac.sys, keep.sys, { battery: true, alternator: true, avionics: true, magnetos: def.kind === 'prop' ? 3 : ac.sys.magnetos });
+      ac.stats = keep.stats;
+      ac.engines.forEach((e, i) => { const k = keep.eng[i]; if (k && k.failed) { e.failed = true; e.fire = k.fire; e.running = false; } });
+      ac.events.length = 0;
+      this.applyStartExtras(Object.assign({}, s, { cold: false }), st);
+      // модель самолёта живёт в сцене — сцена новая, значит и модель новая
+      if (this.model) { try { this.model.dispose(oldScene); } catch (e) { /* старая сцена уже разобрана */ } }
+      const prof = Save.current();
+      this.model = new PlaneModel(this.scene, ac, prof && prof.skins ? prof.skins[def.id] : 'classic');
+      // мир
+      this.world.setTime(hours);
+      this.applyWeather(opts.weather || this.weather || { vis: 30000, cover: 0.2, base: 1500, wind: [0, 0] });
+      this.setupCityRadio();
+      const rw = s.type !== 'air' ? this.world.findRunway(s.icao, s.rwy) : null;
+      if (rw) this.tuneTo(rw);
+      this.navTarget = null; this.setTarget(null);
+      this.camera.resetLook();
+      this.camera.smoothPos.set(0, 0, 0);
+      this.camera.smoothYaw = Math.atan2(Math.sin(-ac.headingTrue * DEG), Math.cos(-ac.headingTrue * DEG));
+      this.hintText = ''; this.warnText = '';
+      this.lastGuideText = null; this.guideNow = null;
+      // настройки полёта теперь про новый город; исходные храним для «Начать заново»
+      const origin = this.cfg._origin || this.cfg;
+      this.cfg = Object.assign({}, origin, { city: cityId, start: s, hours, to: null, arrive: null, _origin: origin, _from: from });
+      this.arrivedAt = { city: cityId, from, end: rw, start: s };
+      // первый кадр нового города (загрузка текстур в видеокарту) рисуем заранее, пока экран ещё закрыт
+      try {
+        this.camera.update(0.016, ac);
+        this.world.update(0, this.cam, ac);
+        this.model.update(0, this.camera.mode === 'cockpit');
+        this.renderer.render(this.scene, this.cam);
+      } catch (e) { /* нарисуется в обычном кадре */ }
+      if (!opts.quiet) this.ui.showLoading(false);
+      this.last = performance.now();
+      this.flying = wasFlying;
+      return true;
+    }
+
+    transitOverlay() {
+      let ov = $('#transit');
+      if (!ov) {
+        ov = document.createElement('div');
+        ov.id = 'transit';
+        ov.style.cssText = 'position:fixed;inset:0;z-index:58;background:#03070f;opacity:0;transition:opacity .7s ease;display:none;color:#fff';
+        document.body.appendChild(ov);
+      }
+      return ov;
+    }
+
+    /* отменить перелёт на полпути (рестарт, выход в меню) */
+    cancelTransit() {
+      const tr = this.transit;
+      this.transit = null;
+      if (tr && tr.handle) { try { tr.handle.dispose(); } catch (e) { /* уже закрыт */ } }
+      const ov = $('#transit');
+      if (ov) { ov.innerHTML = ''; ov.style.opacity = '0'; ov.style.display = 'none'; }
+      this.closeRoutePicker();
+      this.showCruisePrompt(null);
+    }
+
+    /* Начать перелёт в город to. o: { arrive, hours, weather } (шаг O.cruise или настройки свободного полёта). done() — когда самолёт уже в новом городе.
+       Возвращает false, если лететь нельзя. */
+    beginCruise(to, o = {}, done) {
+      if (this.transit || !this.flying || !this.world || !this.ac) return false;
+      if (!CITIES[to] || to === this.world.cityId) return false;
+      const tr = { from: this.world.cityId, to, handle: null };
+      this.transit = tr;
+      this.showCruisePrompt(null);
+      const ov = this.transitOverlay();
+      ov.innerHTML = '';
+      ov.style.display = 'block';
+      void ov.offsetWidth;
+      ov.style.opacity = '1';
+      this.flash('Высота набрана — летим в город ' + CITIES[to].name);
+      setTimeout(() => this.runTransit(tr, o, done), 800);
+      return true;
+    }
+
+    async runTransit(tr, o, done) {
+      if (this.transit !== tr) return;
+      const ov = this.transitOverlay();
+      const ac = this.ac;
+      if (!this.flying || ac.crashed || ac.ditched || (this.mission && this.mission.done)) { this.cancelTransit(); if (this.mission) this.mission.vars.cruising = false; return; } // авария за секунду затемнения
+      this.flying = false; this.paused = false;
+      this.ui.showPause(false);
+      const from = CITIES[tr.from], to = CITIES[tr.to];
+      // 1) экран перелёта на глобусе (если модуля Globe нет — простая надпись)
+      let setStatus = () => {};
+      const cruiseDone = new Promise((res) => {
+        const G = window.Globe;
+        if (G && G.cruise) {
+          try { tr.handle = G.cruise(ov, { from: tr.from, to: tr.to, aircraft: ac.def, hold: true, onDone: res }); setStatus = (t) => tr.handle.setStatus(t); } catch (e) { tr.handle = null; }
+        }
+        if (!tr.handle) {
+          ov.innerHTML = '<div style="position:absolute;inset:0;display:grid;place-items:center;text-align:center;font:700 26px system-ui,sans-serif"><div>✈<br>' + from.name + ' → ' + to.name + '<div id="transit-st" style="font-size:15px;font-weight:600;opacity:.75;margin-top:14px"></div></div></div>';
+          setStatus = (t) => { const e = $('#transit-st'); if (e) e.textContent = t; };
+          setTimeout(res, 2500);
+        }
+      });
+      // 2) пока самолётик летит по глобусу — загружаем город прилёта
+      const hours = o.hours ?? this.arrivalHours(tr.from, tr.to);
+      const ok = await this.switchCity(tr.to, o.arrive, { hours, weather: o.weather, quiet: true, progress: (f) => { if (this.transit === tr) setStatus('Готовим город ' + to.name + '… ' + Math.round(f * 100) + '%'); } });
+      if (this.transit !== tr) return;
+      if (!ok) {
+        this.cancelTransit();
+        this.ui.showHUD(false);
+        this.ui.error('Не удалось загрузить карту города ' + to.name + (this.loadError ? ': ' + this.loadError.message : ''));
+        return;
+      }
+      setStatus('Город ' + to.name + ' готов');
+      await cruiseDone;
+      if (this.transit !== tr) return;
+      // 3) прилетели: показываем новый город
+      if (tr.handle) { try { tr.handle.dispose(); } catch (e) { /* уже закрыт */ } }
+      ov.innerHTML = '';
+      this.transit = null;
+      this.flying = true;
+      this.last = performance.now();
+      Save.gameplay(true);
+      ov.style.opacity = '0';
+      setTimeout(() => { if (!this.transit) ov.style.display = 'none'; }, 750);
+      const a = this.arrivedAt || {};
+      this.message('Добро пожаловать в город ' + to.name + '! ' + (to.flag || ''), 'info');
+      if (a.end) this.atc('Город ' + to.name + (to.country ? ', ' + to.country : '') + '. Добро пожаловать! Заход на полосу ' + a.end.ident + ' разрешён.');
+      try { window.dispatchEvent(new CustomEvent('ng:arrive', { detail: { from: tr.from, to: tr.to, aircraft: ac.def.id, mission: this.mission ? this.mission.def.id : null } })); } catch (e) { /* старый браузер */ }
+      if (done) done();
+      // ILS — на полосу, куда миссия просит садиться
+      const cur = this.mission && this.mission.cur;
+      if (cur && cur.kind === 'land') { const e = this.world.findRunway(cur.icao, cur.rwy); if (e) this.tuneTo(e); }
+    }
+
+    /* клавиша J и кнопка на экране: свободный перелёт */
+    requestCruise() {
+      const ac = this.ac;
+      if (!this.flying || this.paused || this.transit || !ac || ac.crashed || ac.ditched) return;
+      if (this.mission) {
+        const s = this.mission.cur;
+        this.flash(s && s.kind === 'cruise' ? 'Перелёт начнётся сам, когда наберёте высоту' : 'Перелёт в другой город — в свободном полёте');
+        return;
+      }
+      const need = this.cruiseMinAlt();
+      if (ac.onGround || ac.agl * FT < need) { this.flash('Для перелёта наберите высоту ' + need + ' футов над землёй'); return; }
+      if (this.cfg.to && CITIES[this.cfg.to] && this.cfg.to !== this.world.cityId) this.beginCruise(this.cfg.to, { arrive: this.cfg.arrive });
+      else this.openRoutePicker();
+    }
+
+    showCruisePrompt(text) {
+      let b = $('#cruise-go');
+      if (!text) { if (b) b.style.display = 'none'; this.cruisePromptText = ''; return; }
+      if (!b) {
+        b = document.createElement('button');
+        b.id = 'cruise-go';
+        b.style.cssText = 'position:absolute;top:64px;left:50%;transform:translateX(-50%);pointer-events:auto;cursor:pointer;padding:11px 20px;border-radius:14px;border:1px solid rgba(255,210,74,.8);background:rgba(20,30,48,.9);color:#ffe9a8;font:700 16px system-ui,sans-serif;box-shadow:0 6px 24px rgba(0,0,0,.4)';
+        b.addEventListener('click', () => this.requestCruise());
+        $('#hud').appendChild(b);
+      }
+      if (this.cruisePromptText !== text) { b.textContent = text; this.cruisePromptText = text; }
+      b.style.display = '';
+    }
+
+    updateCruisePrompt() {
+      const ac = this.ac;
+      if (this.mission || this.transit || this.picker || !ac || ac.crashed || ac.ditched || ac.onGround || ac.agl * FT < this.cruiseMinAlt() || CITY_ORDER.length < 2) { if (this.cruisePromptText) this.showCruisePrompt(null); return; }
+      const to = this.cfg.to && CITIES[this.cfg.to] && this.cfg.to !== this.world.cityId ? this.cfg.to : null;
+      this.showCruisePrompt(to ? '🌍 Нажмите J — перелёт в город ' + CITIES[to].name : '🌍 Нажмите J — лететь в другой город');
+    }
+
+    /* выбор города прилёта на глобусе (свободный полёт без заданного «to») */
+    openRoutePicker() {
+      if (this.picker) return;
+      const cur = this.world.cityId;
+      const list = CITY_ORDER.filter((c) => CITIES[c] && CITIES[c].files);
+      const ov = document.createElement('div');
+      ov.id = 'route-picker';
+      ov.style.cssText = 'position:fixed;inset:0;z-index:45;background:#03070f;color:#fff;font-family:system-ui,sans-serif';
+      ov.innerHTML = '<div class="rp-globe" style="position:absolute;inset:0"></div>'
+        + '<div style="position:absolute;top:18px;left:50%;transform:translateX(-50%);width:min(680px,calc(100% - 28px));box-sizing:border-box;padding:14px 18px;border-radius:18px;background:rgba(6,14,28,.95);border:1px solid rgba(255,255,255,.18);text-align:center">'
+        + '<div style="font-size:24px;font-weight:800">Куда летим?</div><div class="rp-info" style="margin-top:6px;font-size:15px;color:#cfe0f5">Выберите город на глобусе. Глобус можно крутить.</div>'
+        + '<div class="rp-list" style="display:flex;flex-wrap:wrap;gap:8px;justify-content:center;margin-top:10px"></div></div>'
+        + '<div style="position:absolute;left:50%;bottom:26px;transform:translateX(-50%);display:flex;gap:12px">'
+        + '<button class="rp-go" style="display:none;padding:13px 26px;border-radius:14px;border:0;background:#ffd24a;color:#1a1300;font:800 17px system-ui,sans-serif;cursor:pointer"></button>'
+        + '<button class="rp-back" style="padding:13px 22px;border-radius:14px;border:1px solid rgba(255,255,255,.3);background:rgba(10,24,46,.85);color:#fff;font:700 16px system-ui,sans-serif;cursor:pointer">Вернуться к полёту</button></div>';
+      document.body.appendChild(ov);
+      const P = { el: ov, globe: null, to: null };
+      this.picker = P;
+      this.paused = true;
+      const G = window.Globe;
+      const info = ov.querySelector('.rp-info'), go = ov.querySelector('.rp-go');
+      const choose = (id) => {
+        if (id === cur || !CITIES[id] || !list.includes(id)) return;
+        P.to = id;
+        const c = CITIES[id];
+        const km = G && G.distanceKm ? G.distanceKm(cur, id) : 0;
+        info.textContent = CITIES[cur].name + ' → ' + c.name + (km ? ' · ' + G.formatKm(km) + ' · в пути ' + G.formatHours(G.flightHours(cur, id, this.ac.def)) : '');
+        go.textContent = 'Лететь в город ' + c.name + ' ✈';
+        go.style.display = '';
+        if (P.globe) { P.globe.focus(id); P.globe.setRoutes([{ from: cur, to: id }]); }
+        ov.querySelectorAll('.rp-list button').forEach((b) => { b.style.background = b.dataset.c === id ? '#ffd24a' : 'rgba(255,255,255,.1)'; b.style.color = b.dataset.c === id ? '#1a1300' : '#fff'; });
+      };
+      const box = ov.querySelector('.rp-list');
+      for (const id of list) {
+        if (id === cur) continue;
+        const b = document.createElement('button');
+        b.dataset.c = id;
+        b.textContent = (CITIES[id].flag ? CITIES[id].flag + ' ' : '') + CITIES[id].name;
+        b.style.cssText = 'padding:7px 13px;border-radius:999px;border:1px solid rgba(255,255,255,.25);background:rgba(255,255,255,.1);color:#fff;font:700 14px system-ui,sans-serif;cursor:pointer';
+        b.addEventListener('click', () => choose(id));
+        box.appendChild(b);
+      }
+      if (G && G.mount) {
+        try { P.globe = G.mount(ov.querySelector('.rp-globe'), { cities: list, current: cur, routes: [], onPick: choose }); } catch (e) { P.globe = null; }
+      }
+      ov.querySelector('.rp-back').addEventListener('click', () => this.closeRoutePicker());
+      go.addEventListener('click', () => { const to = P.to; this.closeRoutePicker(); if (to) this.beginCruise(to, {}); });
+    }
+
+    closeRoutePicker() {
+      const P = this.picker;
+      if (!P) return;
+      this.picker = null;
+      if (P.globe) { try { P.globe.dispose(); } catch (e) { /* уже закрыт */ } }
+      P.el.remove();
+      this.paused = false;
       this.last = performance.now();
     }
 
@@ -334,6 +643,7 @@
     respawnSafe() {
       const st = this.resolveStart(this.cfg.start, this.ac.def);
       this.ac.reset(Object.assign(st, { magVar: this.ac.magVar, elev: this.ac.elev }));
+      this.ac.prevV = null;
       if (this.model && this.model.crashed) { this.model.dispose(this.scene); const prof = Save.current(); this.model = new PlaneModel(this.scene, this.ac, prof && prof.skins ? prof.skins[this.ac.def.id] : 'classic'); }
       this.message('Ничего страшного — в инструктаже можно ошибаться. Продолжаем!', 'info');
       this.camera.smoothPos.set(0, 0, 0);
@@ -418,6 +728,7 @@
     atc(text) { this.ui.atc(text); }
 
     togglePause(force) {
+      if (this.picker) { this.closeRoutePicker(); return; }
       if (!this.flying) return;
       this.paused = force !== undefined ? force : !this.paused;
       this.ui.showPause(this.paused);
@@ -442,6 +753,7 @@
     }
 
     exitFlight() {
+      this.cancelTransit();
       if (!this.flying && !this.paused) { this.ui.showHUD(false); return; }
       if (this.ac && !this.mission) Save.logFlight(this.ac.def.id, this.flightTime, false, false);
       this.flying = false; this.paused = false;
@@ -458,6 +770,10 @@
       if (dt > 0.1) dt = 0.1;
       if (!this.world || !this.ac) return;
       const ac = this.ac;
+      if (this.transit && !this.flying) { this.audio.update(dt, ac, this); return; }
+      // в меню с собственной 3D-сценой (глобус, ангар) мир не рисуем: экономим видеокарту
+      if (!this.flying && !this.paused && (this.idleT = (this.idleT || 0) + dt) > 0.5 && document.querySelector('#screens canvas')) { this.audio.update(dt, ac, this); return; }
+      if (this.flying) this.idleT = 0; // идёт перелёт: мир не рисуем, звук приглушён
       if (this.flying && !this.paused) {
         this.input.apply(dt, ac, this.settings);
         this.updateWind(dt);
@@ -473,6 +789,7 @@
         this.handleEvents();
         if (this.mission) this.mission.update(dt);
         this.coach(dt);
+        this.updateCruisePrompt();
         if (this.quiz) this.quiz.tick(dt);
         this.guideT = (this.guideT || 0) + dt;
         if (this.guideT > 0.25) {
@@ -613,6 +930,12 @@
       if (!m) {
         if (ac.onGround && ac.ctrl.parking) return G('🅿️', 'Чтобы поехать — сними стояночный тормоз', ['B']);
         if (ac.onGround && ac.gs < 2 && ac.ctrl.throttle < 0.5) return G('🛫', 'Чтобы взлететь: держи R — полный газ', ['R']);
+        const to = this.cfg.to && CITIES[this.cfg.to] && this.cfg.to !== this.world.cityId ? this.cfg.to : null;
+        if (to && !ac.onGround) {
+          const need = this.cruiseMinAlt();
+          if (aglFt < need) return G('🌍', 'Набери высоту ' + need + ' футов — и полетим в город ' + CITIES[to].name, [UP, 'R'], 'info', 'сейчас ' + Math.round(aglFt / 10) * 10 + ' фт над землёй');
+          return G('🌍', 'Высота есть! Нажми J — летим в город ' + CITIES[to].name, ['J'], 'ok');
+        }
         return null;
       }
       const st = m.cur;
@@ -728,6 +1051,17 @@
           if (ge > 35) return G('⬇️', 'Высоковато — убавь газ и опусти нос', ['F', DN], 'info', 'огни PAPI: много белых');
           if (ge < -25) return G('⬆️', 'Низковато — добавь газ', ['R'], 'info', 'огни PAPI: много красных');
           return G('✅', 'Отлично! Так держать — летим к полосе', [], 'ok', 'огни PAPI: 2 белых и 2 красных');
+        }
+        case 'cruise': {
+          const need = this.cruiseMinAlt(st), name = CITIES[st.to] ? CITIES[st.to].name : '';
+          if (ac.onGround) {
+            if (ac.ctrl.parking) return G('🅿️', 'Сними стояночный тормоз', ['B']);
+            if (ac.ctrl.throttle < 0.95) return G('🚀', 'Дай полный газ — держи R', ['R']);
+            return G('⏩', 'Разгоняйся и взлетай — плавно на себя', [UP]);
+          }
+          if (ac.ctrl.throttle < 0.85) return G('🚀', 'Дай полный газ — набираем высоту', ['R']);
+          if (ac.vs * FPM < 300) return G('⬆️', 'Подними нос — набираем высоту', [UP], 'info', 'нужно ' + need + ' фт над землёй, сейчас ' + Math.round(aglFt / 10) * 10);
+          return G('🌍', 'Хорошо! Набираем высоту — скоро полетим в город ' + name, [], 'ok', Math.round(aglFt / 10) * 10 + ' из ' + need + ' фт');
         }
         case 'ditch': {
           if (aglFt > 150) return G('🌊', 'Планируй к реке: крылья ровно, скорость держи', Math.abs(roll) > 10 ? [roll > 0 ? 'A' : 'D'] : []);

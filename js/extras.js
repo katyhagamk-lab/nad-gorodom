@@ -28,7 +28,7 @@
   function X(p) {
     p = p || Save.current(); if (!p) return null;
     const x = (p.extras && typeof p.extras === 'object') ? p.extras : (p.extras = {});
-    for (const k of ['stamps', 'land', 'ach', 'cnt', 'lm', 'daily']) if (!x[k] || typeof x[k] !== 'object') x[k] = {};
+    for (const k of ['stamps', 'land', 'ach', 'cnt', 'lm', 'daily', 'eggs']) if (!x[k] || typeof x[k] !== 'object') x[k] = {};
     return x;
   }
   const cnt = (x, k) => +x.cnt[k] || 0;
@@ -92,7 +92,7 @@
     const half = Math.ceil(s.list.length / 2);
     const page = (ids, from, n) => `<div class="x-pp-page"><div class="x-pp-head"><span>ВИЗЫ · VISAS</span><span>${n}</span></div><div class="x-pp-grid">${ids.map((c, i) => stampHtml(c, x.stamps[c], from + i, { fresh: x.stamps[c] && !x.stamps[c].seen })).join('')}</div></div>`;
     const fresh = s.got.filter((c) => !x.stamps[c].seen);
-    ui.page({
+    pilotPage(ui, 'passport', {
       title: 'Паспорт пилота', cls: 'x-passport-screen', kicker: esc(p.name) + ' · № ' + esc(String(p.id).slice(-6).toUpperCase()),
       body: `
         <div class="stats x-stats4">
@@ -105,6 +105,12 @@
         <p class="hint x-pp-hint">${s.got.length ? 'Штамп ставят за посадку на полосу. Лети в новый город — в свободном полёте или в миссии-перелёте — и садись!' : 'Паспорт пока пустой. Посади самолёт на полосу в любом городе — и получишь первый штамп!'}</p>`,
     });
     if (fresh.length) { fresh.forEach((c) => { x.stamps[c].seen = true; }); Save.persist(); const g = G(); if (g && g.audio && g.audio.thump) { try { g.audio.thump(0.25); } catch (e) { /* звук выключен */ } } }
+  }
+
+  /* паспорт и достижения — вкладки кабинета пилота (ui.pilotPage); со старым ui.js — отдельные страницы */
+  function pilotPage(ui, tab, o) {
+    if (ui.pilotPage) return ui.pilotPage(tab, { body: o.body, cls: o.cls });
+    return ui.page(o);
   }
 
   /* =====================================================================
@@ -300,14 +306,25 @@
         <span class="x-d-coin">${d.done ? '✔' : '+' + t.coins}<small>🪙</small></span>
       </button>`;
     },
+    /* одна строка для главного экрана: значок, задание, прогресс, награда */
+    lineHtml(d) {
+      const t = this.task(d), k = Math.round(clamp((d.prog || 0) / t.goal, 0, 1) * 100);
+      const streak = d.streak > 0 && (d.done || dayNo() - (d.lastNo || 0) <= 1) ? ' · 🔥 ' + d.streak : '';
+      return `<button class="x-daily line ${d.done ? 'done' : ''}" id="x-daily" title="Задание дня: ${esc(t.text(d))}">
+        <span class="x-d-ic" aria-hidden="true">${d.done ? '✅' : t.icon}</span>
+        <span class="x-d-main"><small>ЗАДАНИЕ ДНЯ${streak}</small><b>${esc(t.text(d))}</b></span>
+        <span class="x-d-side"><em>${d.done ? 'Готово!' : this.progText(d)}</em><span class="pbar"><i style="width:${k}%"></i></span></span>
+        <span class="x-d-coin">${d.done ? '✔' : '+' + t.coins}<small>🪙</small></span>
+      </button>`;
+    },
     dialog(ui, d) {
       const t = this.task(d);
       const m = ui.modal(`<h2>☀️ Задание дня</h2>
         <p style="font-size:17px;font-weight:700">${t.icon} ${esc(t.text(d))}</p>
         <p>${d.done ? 'Сегодня задание уже выполнено. Завтра будет новое!' : 'Сейчас: ' + this.progText(d) + '. Награда: ' + t.coins + ' 🪙. Каждый день — новое задание.'}</p>
         <p class="hint">${d.streak > 0 ? '🔥 Заданий подряд: ' + d.streak + '. ' : ''}Выполняй задания каждый день — за серию дают больше монет (до +25 🪙).</p>
-        <div class="dlg-actions"><button class="btn" data-x="ach">🏅 Достижения</button><button class="btn primary" data-close>Понятно</button></div>`, 'small');
-      const b = $('[data-x="ach"]', m.el); if (b) b.onclick = () => { m.close(); showAchievements(ui); };
+        <div class="dlg-actions"><button class="btn" data-x="ach">🏅 Все достижения</button><button class="btn primary" data-close>Понятно</button></div>`, 'small');
+      const b = $('[data-x="ach"]', m.el); if (b) b.onclick = () => { m.close(); if (ui.showPilot) ui.showPilot('ach'); else showAchievements(ui); };
     },
   };
 
@@ -405,7 +422,7 @@
     const n = ACH.filter((a) => x.ach[a[0]]).length;
     const best = (typeof AIRCRAFT_ORDER !== 'undefined' ? AIRCRAFT_ORDER : Object.keys(x.land)).filter((k) => x.land[k]);
     const d = Daily.get(p);
-    ui.page({
+    pilotPage(ui, 'ach', {
       title: 'Достижения', cls: 'x-ach-screen', kicker: 'Получено ' + n + ' из ' + ACH.length,
       body: `
         <div class="x-ach-top">
@@ -623,6 +640,13 @@
     setTimeout(checkAchievements, 5000);
   });
 
+  /* найденная пасхалка: detail — { id } или строка id; список всех — window.EasterEggs */
+  window.addEventListener('ng:egg', (e) => {
+    const d = e.detail, id = d && typeof d === 'object' ? d.id : d;
+    const x = X(); if (!x || !id) return;
+    if (!x.eggs[id]) { x.eggs[id] = Date.now(); add(x, 'eggs'); Save.persist(); }
+  });
+
   /* =====================================================================
      ПОДКЛЮЧЕНИЕ К ИГРЕ
      ===================================================================== */
@@ -636,8 +660,6 @@
     };
   }
   if (window.UI) {
-    UI.homeActions.push({ id: 'passport', icon: '🛂', label: 'Паспорт', run: (ui) => showPassport(ui) });
-    UI.homeActions.push({ id: 'ach', icon: '🏅', label: 'Достижения', run: (ui) => showAchievements(ui) });
 
     const home = UI.prototype.showHome;
     UI.prototype.showHome = function () {
@@ -645,9 +667,9 @@
       if (p) { try { Daily.event('quiz'); checkAchievements(true); } catch (e) { console.warn('extras: достижения', e); } }
       const r = home.apply(this, arguments);
       try {
-        const box = $('#screens .home-next'), d = p && Daily.get(p);
+        const box = $('#screens #home-notes') || $('#screens .home-next'), d = p && Daily.get(p);
         if (box && d) {
-          box.insertAdjacentHTML('afterbegin', Daily.cardHtml(d));
+          box.insertAdjacentHTML('afterbegin', box.id === 'home-notes' ? Daily.lineHtml(d) : Daily.cardHtml(d));
           $('#x-daily', box).onclick = () => Daily.dialog(this, d);
         }
         announce(this);
@@ -687,7 +709,7 @@
       tb.insertBefore(b, tb.querySelector('.pause-btn'));
     }
     const pm = $('#pause .modal');
-    if (pm) {
+    if (pm && !pm.querySelector('[data-act="photo"]')) {
       const b = document.createElement('button');
       b.className = 'btn'; b.textContent = '📷 Фоторежим';
       b.addEventListener('click', (e) => { e.stopPropagation(); if (!Photo.enter(true)) { const g = G(); if (g) g.ui.toastMenu('Сейчас фоторежим недоступен'); } });

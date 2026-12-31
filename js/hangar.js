@@ -1,5 +1,7 @@
 /* Над городом — 3D-ангар: просмотр модели самолёта в магазине.
-   Hangar.mount(containerEl, { aircraft, skin }) → { set(aircraft, skin), dispose(), look(yaw, pitch, zoom), resize(), canvas }
+   Hangar.mount(containerEl, { aircraft, skin, controls }) → { set(aircraft, skin), dispose(), look(yaw, pitch, zoom, focus), mech({ gear, flaps, lights }), resize(), canvas }
+   focus — показать деталь крупно: 'nose' (кабина), 'gear' (шасси), 'engine' (двигатель), 'tail' (хвост) или null (весь самолёт).
+   Кнопки поверх просмотра (можно выключить: controls: false): шасси, закрылки, огни и «крупно».
    Свой маленький WebGL-рендерер в своём canvas: студийный свет, подиум с тенью и отражением.
    Мышь или палец — вращение, колёсико или щипок — масштаб, двойной щелчок — вид по умолчанию.
    Пока пользователь не трогает модель, она медленно вращается сама. */
@@ -101,14 +103,51 @@
     scene.add(turn, refl);
 
     const S = {
-      id: null, skin: null, model: null, clone: null, radius: 10, height: 4,
+      id: null, skin: null, model: null, clone: null, radius: 10, height: 4, glb: null, pairs: [],
+      focus: null, fk: 0, fpts: {}, fpt: new THREE.Vector3(), fr: 3, propAng: 0,
+      mech: { g: 1, f: 0 }, mt: { g: 1, f: 0 }, lights: false, mechDirty: true,
       yaw: opts.yaw !== undefined ? opts.yaw : -0.65, pitch: opts.pitch !== undefined ? opts.pitch : 0.24, zoom: 1,
       vyaw: 0, idle: 99, auto: opts.autoRotate !== false, disposed: false, raf: 0, last: 0, gone: 0, w: 0, h: 0, t: 0,
     };
 
     function clearModel() {
-      if (S.clone) { refl.remove(S.clone); S.clone = null; }
+      clearRefl();
+      if (S.glb) { turn.remove(S.glb.root); disposeTree(S.glb.root); S.glb = null; }
       if (S.model) { turn.remove(S.model.root); disposeTree(S.model.root); S.model = null; }
+    }
+    // отражение: копия разделяет геометрию и материалы с оригиналом; пары узлов нужны, чтобы двигать в отражении шасси и закрылки
+    function clearRefl() { while (refl.children.length) refl.remove(refl.children[0]); S.clone = null; S.pairs = []; }
+    function buildRefl() {
+      clearRefl();
+      for (const src of [S.model && S.model.root, S.glb && S.glb.root]) {
+        if (!src) continue;
+        const cl2 = src.clone(true), a = [], b = [];
+        src.traverse((o) => a.push(o)); cl2.traverse((o) => b.push(o));
+        for (let i = 0; i < a.length && i < b.length; i++) {
+          if (b[i].isSprite) { b[i].visible = false; continue; }
+          if (b[i].isMesh) { b[i].castShadow = false; b[i].receiveShadow = false; }
+          S.pairs.push(a[i], b[i]);
+        }
+        refl.add(cl2); if (!S.clone) S.clone = cl2;
+      }
+    }
+    function syncRefl() {
+      const p = S.pairs;
+      for (let i = 0; i < p.length; i += 2) { const o = p[i], c = p[i + 1]; c.position.copy(o.position); c.quaternion.copy(o.quaternion); c.scale.copy(o.scale); c.visible = o.visible; }
+    }
+    // подвижные части: шасси, закрылки, предкрылки — тем же кодом, что и в полёте (ModelKit.animParts)
+    const fakeAc = { surf: { a: 0, e: 0, r: 0 }, def: { gearFixed: true, flaps: { deg: [0, 10] }, kind: 'jet' }, gearPos: 1, spoilerPos: 0, engines: [], onGround: true, gs: 0, flaps: 0 };
+    function applyMech(dt) {
+      const M = S.model, K = window.ModelKit;
+      if (!M || !K || !K.animParts) return;
+      const d = (typeof AIRCRAFT !== 'undefined' && AIRCRAFT[S.id]) || null;
+      fakeAc.def = d || fakeAc.def;
+      fakeAc.gearPos = S.mech.g;
+      const deg = fakeAc.def.flaps && fakeAc.def.flaps.deg || [0, 10], n = deg.length - 1;
+      const prop = fakeAc.def.kind === 'prop';
+      const c = { fl: S.mech.f, fd: prop ? S.mech.f * n * (deg[1] || 10) * DEG2 : S.mech.f * 0.7, ang: S.propAng, rpm: 0 };
+      K.animParts(M.parts, fakeAc, c, dt);
+      if (S.glb) K.animParts(S.glb.parts, fakeAc, c, dt);
     }
 
     function set(aircraft, skin) {
@@ -130,7 +169,7 @@
         o.castShadow = true; o.receiveShadow = !(o.material && o.material.transparent);
         o.frustumCulled = false;
       });
-      if (P.disc) { P.disc.visible = false; P.disc.castShadow = false; }
+      for (const dsc of P.discs || (P.disc ? [P.disc] : [])) { dsc.visible = false; dsc.castShadow = false; }
       if (P.blade) P.blade.visible = true;
       if (P.flames) P.flames.forEach((f) => { f.visible = false; });
       for (const k of ['strobeL', 'strobeR', 'strobeT', 'land', 'land2']) if (P[k]) P[k].visible = false;
@@ -148,14 +187,28 @@
       b.root.position.y = -box2.min.y;
       S.height = box2.max.y - box2.min.y;
       S.radius = Math.max(3, 0.5 * Math.hypot(size.x, size.z) * 0.92);
+      b.root.updateMatrixWorld(true);
+      focusPoints(b, box2, def);
       turn.add(b.root);
       S.model = b;
-      // отражение: копия разделяет геометрию и материалы с оригиналом
-      const cl2 = b.root.clone(true);
-      const drop = [];
-      cl2.traverse((o) => { if (o.isSprite) drop.push(o); else if (o.isMesh) { o.castShadow = false; o.receiveShadow = false; } });
-      drop.forEach((o) => o.parent && o.parent.remove(o));
-      refl.add(cl2); S.clone = cl2;
+      S.mech.g = S.mt.g = 1; S.mech.f = S.mt.f = 0; S.mechDirty = true;
+      S.focus = null; S.fk = 0;
+      applyMech(0);
+      buildRefl();
+      // настоящая 3D-модель из открытых источников (Ан-2, Ан-28): грузится в фоне и заменяет процедурную
+      const K = window.ModelKit;
+      if (K && K.assets && K.assets.has(id, sk)) {
+        K.assets.instance(id).then((g) => {
+          if (S.disposed || S.model !== b) { disposeTree(g.root); return; }
+          g.root.position.copy(b.root.position); g.root.rotation.copy(b.root.rotation);
+          g.root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = !(o.material && o.material.transparent); o.frustumCulled = false; } });
+          for (const dsc of g.parts.discs || (g.parts.disc ? [g.parts.disc] : [])) { dsc.visible = false; dsc.castShadow = false; }
+          b.root.traverse((o) => { if (o.isMesh) o.visible = false; });
+          turn.add(g.root); S.glb = g;
+          S.mechDirty = true; applyMech(0); buildRefl(); draw();
+        }).catch(() => { /* остаётся процедурная */ });
+      }
+      updateBar();
       // подиум и свет под размер самолёта
       const R = S.radius;
       floor.scale.setScalar(R * 2.4); ring.scale.setScalar(R * 1.22);
@@ -178,14 +231,50 @@
       draw();
     }
 
+    /* точки для показа деталей крупно (в осях поворотного круга, до поворота): [точка, радиус кадра], по одной на каждый борт */
+    function focusPoints(b, box, def) {
+      const P = b.parts || {}, V = (x, y, z) => new THREE.Vector3(x, y, z), wp = (o) => o.getWorldPosition(new THREE.Vector3());
+      const len = box.max.z - box.min.z, fp = {};
+      const fb = new THREE.Box3(), tb = new THREE.Box3();
+      for (const m of P.eyeHide || []) if (m && m.isMesh) { m.geometry.computeBoundingBox(); tb.copy(m.geometry.boundingBox).applyMatrix4(m.matrixWorld); fb.union(tb); }
+      if (fb.isEmpty()) fb.copy(box);
+      const fh = fb.max.y - fb.min.y;
+      fp.nose = [[V(0, fb.min.y + fh * 0.6, fb.min.z + Math.min(len * 0.07, fh * 1.4)), Math.max(1.2, fh * 0.9)]];
+      fp.tail = [[V(0, box.min.y + (box.max.y - box.min.y) * 0.72, box.max.z - len * 0.1), Math.max(1.5, (box.max.y - box.min.y) * 0.42)]];
+      const gr = Math.min(9, Math.max(1.3, S.radius * 0.15));
+      const gears = [P.gearL, P.gearR].filter(Boolean).map(wp);
+      if (!gears.length && def && def.gear) for (const g of def.gear.slice(1, 3)) gears.push(V(g.pos[0], 0, g.pos[2]).add(b.root.position));
+      fp.gear = gears.map((v) => [V(v.x, Math.max(0.5, (v.y + box.min.y) * 0.5 + gr * 0.15), v.z), gr]);
+      const er = Math.min(7, Math.max(1.2, S.radius * 0.14));
+      const engs = (P.focusEngine || (P.fans && P.fans.length ? P.fans : P.props && P.props.length ? P.props : P.prop ? [P.prop] : [])).map(wp);
+      fp.engine = engs.map((v) => [v, er]);
+      if (!fp.engine.length) fp.engine = fp.nose;
+      if (!fp.gear.length) fp.gear = fp.nose;
+      S.fpts = fp;
+    }
+    // из точек детали берём ту, что ближе к камере при текущем повороте
+    function pickFocus() {
+      const L = S.focus && S.fpts[S.focus];
+      if (!L || !L.length) { S.focus = null; return; }
+      let best = null, bz = -1e9;
+      for (const [v, r] of L) { const z = -v.x * Math.sin(S.yaw) + v.z * Math.cos(S.yaw); if (z > bz) { bz = z; best = [v, r]; } }
+      S.fpt.copy(best[0]); S.fr = best[1];
+    }
+    const camT = new THREE.Vector3(), camF = new THREE.Vector3();
     function place() {
       const R = S.radius, vf = camera.fov * DEG2 / 2, hf = Math.atan(Math.tan(vf) * camera.aspect);
       // самолёт широкий и плоский: вписываем по ширине кадра и проверяем высоту
-      const d = Math.max(R / Math.tan(hf) * 1.12, (R * (0.25 + 0.75 * Math.abs(Math.sin(S.pitch))) + S.height * 0.55) / Math.tan(vf) * 1.08) * S.zoom;
-      const ty = S.height * 0.42;
-      camera.position.set(0, ty + Math.sin(S.pitch) * d, Math.cos(S.pitch) * d);
-      camera.near = Math.max(0.2, d - R * 2.5); camera.far = d + R * 8; camera.updateProjectionMatrix();
-      camera.lookAt(0, ty, 0);
+      let d = Math.max(R / Math.tan(hf) * 1.12, (R * (0.25 + 0.75 * Math.abs(Math.sin(S.pitch))) + S.height * 0.55) / Math.tan(vf) * 1.08) * (S.focus ? 1 : S.zoom);
+      camT.set(0, S.height * 0.42, 0);
+      if (S.fk > 0.001) {
+        // деталь крупно: плавный переход к её точке и расстоянию
+        camF.copy(S.fpt).applyAxisAngle(new THREE.Vector3(0, 1, 0), S.yaw);
+        const df = S.fr / Math.tan(Math.min(vf, hf)) * 1.25 * S.zoom, k = S.fk * S.fk * (3 - 2 * S.fk);
+        camT.lerp(camF, k); d += (df - d) * k;
+      }
+      camera.position.set(camT.x, camT.y + Math.sin(S.pitch) * d, camT.z + Math.cos(S.pitch) * d);
+      camera.near = Math.max(0.05, Math.min(d * 0.25, d - R * 2.5)); camera.far = d + R * 8; camera.updateProjectionMatrix();
+      camera.lookAt(camT);
       turn.rotation.y = S.yaw; refl.rotation.y = S.yaw;
     }
     function draw() { if (S.disposed || !S.w) return; place(); renderer.render(scene, camera); }
@@ -203,12 +292,25 @@
         S.yaw += S.vyaw * dt; S.vyaw *= Math.exp(-3.5 * dt);
         if (S.auto && S.idle > 2.2) S.yaw += 0.22 * cl((S.idle - 2.2) / 1.5, 0, 1) * dt;
       }
+      // переход к детали и обратно
+      const ft = S.focus ? 1 : 0;
+      if (S.fk !== ft) S.fk = ft > S.fk ? Math.min(1, S.fk + dt * 1.6) : Math.max(0, S.fk - dt * 1.6);
       const M = S.model;
       if (M) {
         const P = M.parts;
         if (P.fans) P.fans.forEach((f, i) => { if (f) f.rotation.z += (i % 2 ? -1 : 1) * 2.4 * dt; });
-        if (P.prop) P.prop.rotation.z += 3.2 * dt;
-        if (P.beacon) { const on = (S.t % 1.4) < 0.16; P.beacon.visible = on; if (P.beacon2) P.beacon2.visible = on; }
+        S.propAng += 3.2 * dt;
+        // шасси и закрылки едут к заданному положению
+        const mv = (a, b, sp) => (a < b ? Math.min(b, a + sp * dt) : Math.max(b, a - sp * dt));
+        if (S.mech.g !== S.mt.g || S.mech.f !== S.mt.f) { S.mech.g = mv(S.mech.g, S.mt.g, 0.3); S.mech.f = mv(S.mech.f, S.mt.f, 0.4); S.mechDirty = true; }
+        if (S.mechDirty || P.props || P.prop || (S.glb && (S.glb.parts.prop || S.glb.parts.props))) applyMech(dt);
+        // огни: навигационные и маяк всегда; кнопка «Огни» добавляет фары, рулёжную и стробы
+        const blink = (S.t % 1.2) < 0.06 || ((S.t % 1.2) > 0.15 && (S.t % 1.2) < 0.2), bcn = (S.t % 1.4) < 0.16, L = S.lights;
+        const vis = (k, v) => { if (P[k]) P[k].visible = !!v; };
+        vis('beacon', bcn); vis('beacon2', bcn);
+        vis('strobeL', L && blink); vis('strobeR', L && blink); vis('strobeT', L && blink);
+        vis('land', L); vis('land2', L); vis('taxi', L && S.mech.g > 0.9);
+        if (S.mechDirty) { syncRefl(); S.mechDirty = false; }
       }
       draw();
     }
@@ -229,7 +331,7 @@
       touch();
       if (drag.pts.size >= 2) {
         const [a, b] = [...drag.pts.values()], d = Math.hypot(a.x - b.x, a.y - b.y) || 1;
-        S.zoom = cl(S.zoom * drag.pinch / d, 0.45, 1.9); drag.pinch = d;
+        S.zoom = cl(S.zoom * drag.pinch / d, zMin(), 1.9); drag.pinch = d;
       } else {
         const k = 3.2 / Math.max(240, S.w);
         S.yaw += dx * k * 2; S.vyaw = dx * k * 2 * 60 * 0.6;
@@ -242,8 +344,9 @@
       if (drag.pts.size === 0) { drag.on = false; canvas.style.cursor = 'grab'; }
       touch();
     };
-    const onWheel = (e) => { e.preventDefault(); S.zoom = cl(S.zoom * (e.deltaY > 0 ? 1.1 : 0.9), 0.45, 1.9); touch(); };
-    const onDbl = () => { S.pitch = 0.24; S.zoom = 1; touch(); };
+    const zMin = () => (S.focus ? 0.3 : 0.45);
+    const onWheel = (e) => { e.preventDefault(); S.zoom = cl(S.zoom * (e.deltaY > 0 ? 1.1 : 0.9), zMin(), 1.9); touch(); };
+    const onDbl = () => { S.pitch = 0.24; S.zoom = 1; S.focus = null; updateBar(); touch(); };
     const onLost = (e) => { e.preventDefault(); };
     canvas.addEventListener('pointerdown', onDown);
     canvas.addEventListener('pointermove', onMove);
@@ -256,9 +359,68 @@
     if (typeof ResizeObserver !== 'undefined') { ro = new ResizeObserver(() => resize()); ro.observe(container); }
     window.addEventListener('resize', resize);
 
+    // ---- кнопки поверх просмотра: шасси, закрылки, огни и показ деталей крупно
+    let bar = null;
+    const FOCUS = { nose: [2.55, 0.1], gear: [2.1, 0.02], engine: [2.45, 0.08], tail: [-0.75, 0.22] };
+    function look(yaw, pitch, zoom, focus) {
+      if (focus !== undefined) { S.focus = focus && S.fpts[focus] ? focus : null; }
+      if (yaw !== undefined && yaw !== null) S.yaw = yaw;
+      if (pitch !== undefined && pitch !== null) S.pitch = cl(pitch, -0.05, 1.3);
+      if (zoom !== undefined && zoom !== null) S.zoom = cl(zoom, zMin(), 1.9);
+      if (S.focus) pickFocus();
+      S.idle = 0; S.vyaw = 0; updateBar(); draw();
+    }
+    function mech(o = {}) {
+      if (o.gear !== undefined) S.mt.g = o.gear ? 1 : 0;
+      if (o.flaps !== undefined) S.mt.f = cl(+o.flaps || 0, 0, 1);
+      if (o.lights !== undefined) S.lights = !!o.lights;
+      if (o.instant) { S.mech.g = S.mt.g; S.mech.f = S.mt.f; S.fk = S.focus ? 1 : 0; }
+      S.mechDirty = true; S.idle = 0; updateBar();
+    }
+    function updateBar() {
+      if (!bar) return;
+      const d = typeof AIRCRAFT !== 'undefined' ? AIRCRAFT[S.id] : null, fixed = !d || d.gearFixed;
+      for (const btn of bar.querySelectorAll('button')) {
+        const k = btn.dataset.hgm;
+        let on = false;
+        if (k === 'gear') { on = S.mt.g > 0.5; btn.disabled = fixed; btn.title = fixed ? 'У этого самолёта шасси не убирается' : (on ? 'Убрать шасси' : 'Выпустить шасси'); }
+        else if (k === 'flaps') { on = S.mt.f > 0.5; btn.title = on ? 'Убрать закрылки' : 'Выпустить закрылки'; }
+        else if (k === 'lights') { on = S.lights; btn.title = on ? 'Выключить фары и стробы' : 'Включить фары и стробы'; }
+        else if (k.startsWith('f-')) on = (S.focus || 'all') === k.slice(2);
+        btn.setAttribute('aria-pressed', on ? 'true' : 'false');
+        btn.style.background = on ? 'rgba(88,180,255,0.88)' : 'rgba(10,20,36,0.72)';
+        btn.style.color = on ? '#06121f' : '#dfe9f7';
+        btn.style.opacity = btn.disabled ? '0.45' : '1';
+        btn.style.cursor = btn.disabled ? 'default' : 'pointer';
+      }
+    }
+    if (opts.controls !== false) {
+      if (getComputedStyle(container).position === 'static') container.style.position = 'relative';
+      bar = document.createElement('div');
+      bar.className = 'hg-mech';
+      bar.style.cssText = 'position:absolute;right:10px;top:10px;display:flex;flex-direction:column;gap:6px;align-items:flex-end;z-index:2;pointer-events:none;max-width:calc(100% - 20px)';
+      const bs = 'pointer-events:auto;font:600 12px/1.1 system-ui,-apple-system,sans-serif;padding:7px 10px;border-radius:8px;border:1px solid rgba(160,190,230,0.35);background:rgba(10,20,36,0.72);color:#dfe9f7;cursor:pointer;white-space:nowrap';
+      const row = (label, items) => `<div role="group" aria-label="${label}" style="display:flex;gap:5px;flex-wrap:wrap;justify-content:flex-end">` +
+        items.map(([k, t]) => `<button type="button" data-hgm="${k}" style="${bs}">${t}</button>`).join('') + '</div>';
+      bar.innerHTML = row('Механизация и огни', [['gear', 'Шасси'], ['flaps', 'Закрылки'], ['lights', 'Огни']]) +
+        row('Показать крупно', [['f-all', 'Весь'], ['f-nose', 'Кабина'], ['f-gear', 'Стойки'], ['f-engine', 'Двигатель'], ['f-tail', 'Хвост']]);
+      bar.addEventListener('click', (e) => {
+        const btn = e.target.closest('button[data-hgm]'); if (!btn || btn.disabled) return;
+        const k = btn.dataset.hgm;
+        if (k === 'gear') mech({ gear: S.mt.g < 0.5 });
+        else if (k === 'flaps') mech({ flaps: S.mt.f < 0.5 ? 1 : 0 });
+        else if (k === 'lights') mech({ lights: !S.lights });
+        else if (k === 'f-all') look(undefined, 0.24, 1, null);
+        else { const f = k.slice(2), v = FOCUS[f]; look(v[0], v[1], 1, f); }
+      });
+      container.appendChild(bar);
+      updateBar();
+    }
+
     function dispose() {
       if (S.disposed) return;
       cancelAnimationFrame(S.raf);
+      if (bar && bar.parentNode) bar.parentNode.removeChild(bar);
       clearModel();
       S.disposed = true;
       canvas.removeEventListener('pointerdown', onDown); canvas.removeEventListener('pointermove', onMove);
@@ -286,8 +448,11 @@
       set,
       dispose,
       resize,
-      /* задать вид вручную: поворот круга и наклон камеры в радианах, масштаб (1 — весь самолёт в кадре) */
-      look(yaw, pitch, zoom) { if (yaw !== undefined) S.yaw = yaw; if (pitch !== undefined) S.pitch = cl(pitch, -0.05, 1.3); if (zoom !== undefined) S.zoom = cl(zoom, 0.45, 1.9); S.idle = 0; S.vyaw = 0; draw(); },
+      /* задать вид вручную: поворот круга и наклон камеры в радианах, масштаб (1 — весь самолёт или вся деталь в кадре),
+         focus — деталь крупно ('nose' | 'gear' | 'engine' | 'tail') или null — весь самолёт */
+      look,
+      /* шасси (true — выпущено), закрылки 0…1, огни (фары и стробы); instant — сразу, без анимации */
+      mech,
       autoRotate(on) { S.auto = !!on; },
       get info() { return { aircraft: S.id, skin: S.skin, radius: S.radius, height: S.height, memory: Object.assign({}, renderer.info.memory) }; },
     };

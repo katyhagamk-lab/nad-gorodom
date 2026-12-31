@@ -409,9 +409,6 @@ dd { margin: 1px 0 0; font-weight: 800; font-size: 15px; overflow-wrap: anywhere
 .hg-card .btn:not(.primary) { background: #e3d8bb; color: var(--ink); border-color: rgba(20,33,61,0.25); box-shadow: 0 4px 0 rgba(20,33,61,0.25); }
 
 /* ---------- свободный полёт ---------- */
-.tabs { display: flex; gap: 6px; margin-bottom: 14px; flex-wrap: wrap; }
-.tabs button { min-height: 46px; padding: 8px 18px; border-radius: 14px 14px 4px 4px; border: 1px solid var(--line); background: rgba(12,26,54,0.7); color: var(--muted); font-weight: 800; font-size: 15px; cursor: pointer; }
-.tabs button.on { color: #fff; box-shadow: inset 0 -3px 0 var(--amber); background: var(--night-2); }
 .free { display: grid; grid-template-columns: 1.15fr 1fr; gap: 14px; align-items: start; }
 .free .panel + .panel { margin-top: 0; }
 .opts { display: grid; grid-template-columns: repeat(auto-fill, minmax(138px, 1fr)); gap: 8px; }
@@ -793,7 +790,7 @@ body.in-cockpit #guide { bottom: auto; top: 112px; }
   #guide .cap { min-width: 40px; height: 40px; padding: 0 6px; } #guide .cap b { font-size: 18px; } #guide .cap.wide { min-width: 66px; } #guide .cap.wide b { font-size: 12px; } #guide .cap i { font-size: 9px; right: 4px; bottom: 1px; }
   #coach { bottom: 8px; font-size: 13px; padding: 6px 12px; max-width: calc(100vw - 350px); }
   #toast { top: 60px; } #toast .t { font-size: 13px; padding: 7px 12px; }
-  body.in-cockpit #guide { top: 60px; }
+  body.in-cockpit #guide { top: 104px; }   /* в кабине верхняя строка на 56 px — подсказка ниже неё, не закрывает кнопку «Вид» */
   .q-prompt { font-size: 18px; margin: 4px 0 8px; } .q-word { font-size: 30px; margin: 2px 0 8px; } .q-opt { padding: 9px 16px; font-size: 17px; min-width: 90px; }
   .q-input { font-size: 28px; min-height: 40px; } .q-pad { grid-template-columns: repeat(6, 56px); } .q-pad button { height: 40px; font-size: 18px; }
   .quiz-card { padding: 12px 16px; } .q-foot { margin-top: 8px; }
@@ -950,4 +947,136 @@ body.x-photo-mode #hud, body.x-photo-mode #panel { display: none !important; }
   .x-ph-bar { bottom: 8px; padding: 6px; gap: 6px; }
   .x-ph-top { top: 6px; padding: 5px 10px; }
   .x-ach-top { margin-bottom: 10px; }
+}
+
+/* ---------- навигация: единые вкладки, кабинет пилота, главный экран (структура меню) ---------- */
+/* полоса вкладок — всегда сразу под шапкой экрана, одинаковая во всех разделах */
+.subnav { flex: none; display: flex; gap: 6px; overflow-x: auto; overflow-y: hidden; scrollbar-width: none; padding: 10px max(22px, calc((100% - 1240px) / 2)) 0; background: rgba(7,16,34,0.62); border-bottom: 1px solid var(--line); z-index: 2; }
+.subnav::-webkit-scrollbar { display: none; }
+.tab { position: relative; flex: none; display: inline-flex; align-items: center; gap: 8px; min-height: 46px; padding: 8px 16px; border-radius: 14px 14px 0 0; border: 1px solid var(--line); border-bottom: 0; background: rgba(12,26,54,0.7); color: var(--muted); font-weight: 800; font-size: 15px; white-space: nowrap; cursor: pointer; }
+.tab:hover { color: var(--text); background: rgba(28,51,99,0.8); }
+.tab.on { color: #fff; background: var(--night-2); border-color: rgba(255,178,62,0.5); }   /* выбранная вкладка — тонкая янтарная рамка, без толстой полосы */
+.tab-ic { font-size: 17px; line-height: 1; }
+.tab:focus-visible { outline-offset: -3px; }
+.badge { display: inline-grid; place-items: center; min-width: 20px; height: 20px; padding: 0 5px; border-radius: 99px; background: var(--amber); color: #2b1800; font-size: 12px; font-weight: 900; line-height: 1; box-shadow: 0 0 0 2px var(--night-0); }
+
+/* главный экран: плашка пилота — единственный вход в кабинет пилота */
+.pilot-chip { position: relative; padding-right: 8px; }
+.pc-txt { min-width: 0; }
+.pc-go { display: grid; place-items: center; width: 26px; height: 26px; border-radius: 50%; background: rgba(170,198,255,0.14); color: var(--amber2); font-size: 18px; font-weight: 900; line-height: 1; flex: none; margin-left: 2px; }
+.pilot-chip:hover .pc-go { background: var(--amber); color: #2b1800; }
+.pilot-chip .badge { position: absolute; top: -5px; right: -5px; }
+.top-btn { gap: 8px; min-height: 44px; padding: 6px 14px; background: rgba(19,37,74,0.9); }
+.top-btn > span:first-child { font-size: 17px; line-height: 1; }
+.home-next { bottom: 124px; }            /* талон и табло городов — над доком */
+.home-side { bottom: 124px; }
+.menu-toast.top { bottom: auto; top: 74px; }   /* на главном внизу док — сообщения сверху */
+.home-notes { display: grid; gap: 8px; }
+.home-notes:empty { display: none; }
+.dock { gap: 4px; }
+.dock-btn { width: 124px; min-height: 78px; font-size: 14px; gap: 5px; }
+.dock-ic { font-size: 28px; }
+.dock-meta { display: grid; gap: 3px; width: 100%; max-width: 100px; justify-items: center; }
+.dock-meta .pbar { width: 84px; height: 4px; }
+.dock-meta small { font-family: var(--mono); font-size: 10.5px; font-weight: 700; color: var(--muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 100%; }
+
+/* задание дня — одна строка над посадочным талоном */
+.x-daily.line { padding: 7px 12px 7px 8px; gap: 10px; border-radius: 14px; box-shadow: 0 6px 16px rgba(0,0,0,0.3); }
+.x-daily.line .x-d-ic { width: 36px; height: 36px; font-size: 19px; border-radius: 10px; }
+.x-daily.line .x-d-main { gap: 1px; }
+.x-daily.line .x-d-main b { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.x-d-side { flex: none; width: 70px; display: grid; gap: 4px; justify-items: end; }
+.x-d-side em { font-style: normal; font-family: var(--mono); font-size: 11px; color: var(--muted); white-space: nowrap; }
+.x-daily.done .x-d-side em { color: var(--green); }
+.x-d-side .pbar { width: 100%; height: 5px; }
+.x-daily.line .x-d-coin { font-size: 14px; }
+.x-daily.line .x-d-coin small { font-size: 11px; }
+
+/* пауза: «Продолжить» крупно, четыре действия сеткой, выход отдельно */
+.pause-note { text-align: center; margin: -6px 0 6px; }
+.pause-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+#pause .modal .pause-grid .btn { width: 100%; padding-left: 8px; padding-right: 8px; }
+
+/* кабинет пилота */
+/* разбор полёта: кнопки «Следующая / Карта миссий / На главный экран» прилипают к низу, если разбор длиннее экрана */
+.db-card { overflow: clip; }
+.db-actions { position: sticky; bottom: 0; z-index: 2; margin: 18px -26px -22px; padding: 12px 26px 18px; background: var(--paper); box-shadow: 0 -12px 14px -12px rgba(20,33,61,0.35); }
+.login-top { position: sticky; top: 0; }   /* «Сменить пилота»: шапка с «Назад», как на других экранах */
+.lic-next { margin-top: 4px; font-size: 13px; color: var(--ink-soft); line-height: 1.35; }
+.notice { display: flex; align-items: center; gap: 12px; width: 100%; margin-top: 14px; padding: 12px 14px; border-radius: 14px; border: 1px solid rgba(255,178,62,0.6); background: rgba(255,178,62,0.12); color: var(--text); text-align: left; font-size: 14px; cursor: pointer; }
+.notice:hover { background: rgba(255,178,62,0.2); }
+.notice > span:first-child { font-size: 22px; flex: none; }
+.notice > span:nth-child(2) { flex: 1; min-width: 0; }
+.notice > span:last-child:not(:nth-child(2)) { font-size: 22px; font-weight: 900; color: var(--amber2); }
+.notice b { display: block; }
+.notice small { display: block; color: #ffe2b8; font-size: 12.5px; line-height: 1.35; }
+.notice.static { cursor: default; margin: 0 0 14px; }
+.notice.static:hover { background: rgba(255,178,62,0.12); }
+.code-cols { display: grid; grid-template-columns: 1.2fr 1fr; gap: 14px; align-items: start; }
+.code-cols .panel + .panel { margin-top: 0; }
+.code-cols p { font-size: 14px; }
+.eggs-city h3 { margin-top: 0; }
+.eggs-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
+.egg { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 12px; background: rgba(7,16,34,0.6); border: 1px dashed var(--line); min-width: 0; }
+.egg.got { border-style: solid; border-color: rgba(255,178,62,0.55); background: linear-gradient(135deg, rgba(255,178,62,0.14), rgba(7,16,34,0.6) 60%); }
+.egg-ic { font-size: 22px; flex: none; }
+.egg-main { min-width: 0; }
+.egg-main b { display: block; font-size: 14.5px; }
+.egg-main small { display: block; color: var(--muted); font-size: 12.5px; line-height: 1.3; }
+
+/* крупнее зона нажатия у переключателей и кружков */
+.toggle::before { content: ""; position: absolute; inset: -6px -6px; }
+
+/* полёт: предупреждения — под кнопками верхней строки, чтобы не наезжали на них */
+#warn { top: 60px; }
+body.in-cockpit #warn { top: 14px; }   /* в кабине верхняя строка опущена на 56 px — предупреждения остаются над ней, как раньше */
+
+@media (max-width: 1100px) {
+  .dock-btn { width: 112px; }
+}
+@media (max-width: 900px) {
+  .code-cols { grid-template-columns: 1fr 1fr; }
+  .dock-btn { width: 104px; font-size: 13px; }
+  .tab { padding: 8px 12px; font-size: 14px; }
+  /* подписи кнопок в полёте остаются, прячутся только клавиши */
+  .tb span { display: inline; }
+  .tb { padding: 6px 9px; font-size: 12.5px; gap: 5px; }
+}
+@media (max-width: 700px) {
+  .code-cols { grid-template-columns: 1fr; }
+  .tb span { display: none; }
+  .pc-txt small { display: none; }
+}
+@media (max-height: 560px) {
+  .subnav { padding-top: 5px; }
+  .tab { min-height: 40px; padding: 5px 12px; font-size: 13.5px; gap: 6px; }
+  .tab-ic { font-size: 15px; }
+  .top-btn { min-height: 40px; padding: 4px 12px; }
+  .pilot-chip .badge { top: -4px; right: -4px; }
+  .pc-go { width: 22px; height: 22px; font-size: 15px; }
+  .dock-btn { width: 108px; min-height: 58px; font-size: 12.5px; gap: 2px; }
+  .dock-ic { font-size: 21px; }
+  .dock-meta { gap: 2px; }
+  .dock-meta .pbar { width: 72px; }
+  .dock-meta small { font-size: 9.5px; }
+  .home-next, .home-side { bottom: 96px; }
+  .menu-toast.top { top: 58px; }
+  .x-daily.line { padding: 4px 10px 4px 6px; gap: 8px; }
+  .x-daily.line .x-d-ic { width: 30px; height: 30px; font-size: 16px; }
+  .x-daily.line .x-d-main small { font-size: 9.5px; }
+  .x-daily.line .x-d-main b { font-size: 12.5px; }
+  .x-d-side { width: 56px; }
+  .pause-note { display: none; }
+  .pause-grid { gap: 6px; }
+  .notice { margin-top: 10px; padding: 8px 12px; }
+  .db-actions { margin: 12px -18px -14px; padding: 8px 18px 10px; gap: 8px; }
+  .db-actions .btn, .db-actions .btn.big { min-height: 40px; padding: 6px 14px; font-size: 14px; }
+  #warn { top: 52px; }
+  #toast { top: 96px; }
+}
+
+/* Ангар на узком или низком экране: кнопки «Шасси / Весь…» уходят вниз, чтобы не закрывать название самолёта */
+@media (max-width: 900px), (max-height: 560px) {
+  .hg-view .hg-mech { top: auto !important; bottom: 8px !important; right: 8px !important; }
+  .hg-view .hg-mech button { padding: 5px 8px !important; font-size: 11px !important; }
 }

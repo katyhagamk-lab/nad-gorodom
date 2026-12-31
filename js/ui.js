@@ -54,7 +54,7 @@
     'В кабине наведи мышку на любой прибор — он расскажет, что показывает.',
     'Над рекой Гудзон маленькие самолёты летают ниже 1300 футов. Это настоящее правило Нью-Йорка.',
     'Большой лайнер не даст себя уронить: компьютеры помогают пилоту. Маленькая Cessna такого не умеет — будь внимателен.',
-    'Код пилота в «Профиле» переносит весь прогресс на другой компьютер или планшет.',
+    'Код пилота переносит весь прогресс на другой компьютер или планшет. Он в кабинете пилота: нажми на своё имя на главном экране.',
   ];
   const WEATHER = { clear: { vis: 35000, cover: 0.15, base: 1800, wind: [0, 0] }, clouds: { vis: 18000, cover: 0.7, base: 1100, wind: [240, 8] }, wind: { vis: 25000, cover: 0.4, base: 1600, wind: [280, 16], gust: 8, turb: 0.5 }, fog: { vis: 2500, cover: 0.9, base: 300, wind: [180, 4] } };
   const TIMES = [[7, 'Рассвет', '🌅'], [12, 'День', '☀️'], [18.6, 'Закат', '🌇'], [22, 'Ночь', '🌙']];
@@ -94,12 +94,17 @@
       this.screens = $('#screens');
       this.hudT = 0;
       this.cleanups = [];
+      this.kbd = false;          // последний ввод был с клавиатуры — тогда при смене экрана переносим фокус
+      this.buildPause();
       $('#topbar').addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) this.act(b.dataset.act); });
       $('#pause').addEventListener('click', (e) => { const b = e.target.closest('[data-act]'); if (b) this.act(b.dataset.act); });
       $('#help').addEventListener('click', (e) => { if (e.target.id === 'help' || e.target.closest('[data-close]')) this.toggleHelp(false); });
       $('#map').addEventListener('click', () => this.toggleMap(false));
       $('#map').addEventListener('wheel', (e) => { this.mapZoom = clamp((this.mapZoom || 1) * (e.deltaY > 0 ? 0.85 : 1.18), 1, 8); this.drawBigMap(); }, { passive: true });
+      window.addEventListener('pointerdown', () => { this.kbd = false; }, true);
+      /* Esc в меню — «Назад»: закрыть окно, карточку города или вернуться на экран выше. В полёте Esc — пауза (js/game.js). */
       window.addEventListener('keydown', (e) => {
+        if (['Tab', 'Enter', 'Space', 'ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown'].includes(e.code)) this.kbd = true;
         if (e.code !== 'Escape') return;
         if (!$('#help').classList.contains('hidden')) { this.toggleHelp(false); e.stopImmediatePropagation(); return; }
         if (!$('#map').classList.contains('hidden')) { this.toggleMap(false); e.stopImmediatePropagation(); return; }
@@ -107,6 +112,7 @@
         if ($('#ui').classList.contains('hidden')) return;
         const dlg = $('#ui .ng-modal:last-of-type');
         if (dlg) { if (dlg._close) dlg._close(); e.stopImmediatePropagation(); return; }
+        if ($('#home-side.city-open')) { this.homeCities(null); e.stopImmediatePropagation(); return; }
         const back = $('#screens [data-back]');
         if (back) { back.click(); e.stopImmediatePropagation(); }
       }, true);
@@ -121,14 +127,33 @@
       if (a === 'pause') g.togglePause(true);
       if (a === 'resume') g.togglePause(false);
       if (a === 'restart') { g.togglePause(false); g.exitFlight(); g.startFlight(g.cfg); }
+      if (a === 'photo') { const P = window.Extras && Extras.photo; if (!P || !P.enter(true)) this.toastMenu('Сейчас фоторежим недоступен'); }
       if (a === 'settings') { this.settingsFromPause = true; $('#pause').classList.add('hidden'); this.showUI(true); this.showSettings(); }
       if (a === 'quit') { g.exitFlight(); this.showUI(true); this.showMenu(); }
+    }
+
+    /* меню паузы: главное действие крупно, остальные сеткой, выход отдельно */
+    buildPause() {
+      const m = $('#pause .modal'); if (!m) return;
+      m.setAttribute('role', 'dialog'); m.setAttribute('aria-modal', 'true'); m.setAttribute('aria-label', 'Пауза');
+      m.innerHTML = `
+        <h2>⏸ Пауза</h2>
+        <p class="muted pause-note">Игра остановлена. Esc — продолжить.</p>
+        <button class="btn primary big" data-act="resume">▶ Продолжить полёт</button>
+        <div class="pause-grid">
+          <button class="btn" data-act="restart"><span aria-hidden="true">↻</span> Начать заново</button>
+          ${window.Extras || document.querySelector('script[src*="extras.js"]') ? '<button class="btn" data-act="photo"><span aria-hidden="true">📷</span> Фоторежим</button>' : ''}
+          <button class="btn" data-act="help"><span aria-hidden="true">⌨️</span> Клавиши</button>
+          <button class="btn" data-act="settings"><span aria-hidden="true">⚙️</span> Настройки</button>
+        </div>
+        <button class="btn ghost" data-act="quit">Выйти на главный экран</button>`;
     }
 
     /* ---------- каркас экранов ---------- */
     cleanup() { this.cleanups.splice(0).forEach((f) => { try { f(); } catch (e) { /* модуль уже убран */ } }); }
     show(html, cls = '') {
       this.cleanup();
+      this.pageKey = null;
       $$('#ui .ng-modal').forEach((m) => m.remove());
       this.screens.innerHTML = `<div class="screen ${cls}">${html}</div>`;
       this.screens.scrollTop = 0;
@@ -139,18 +164,63 @@
       const p = Save.current(); if (!p) return '';
       return `<div class="wallet"><span class="w-coin" title="Монеты — трать в ангаре">🪙 <b>${num(p.coins || 0)}</b></span><span class="w-star" title="Звёзды за миссии">★ <b>${Save.totalStars()}</b></span></div>`;
     }
-    /* обычная страница: шапка с кнопкой «назад», прокручиваемое тело, необязательный низ с кнопками */
-    page({ title, kicker, back, backLabel, right, body, foot, cls }) {
+    /* Обычная страница — одинаковая везде: шапка («Назад» слева, заголовок, справа — кошелёк или своё),
+       под шапкой необязательная полоса вкладок, прокручиваемое тело, необязательный низ с кнопками.
+       tabs: { items: [[id, значок, подпись, метка?]], on: id, go(id) } */
+    page({ title, kicker, back, backLabel, right, body, foot, cls, tabs }) {
+      /* фокус с клавиатуры: на новом экране — «Назад» или выбранная вкладка; при перерисовке того же экрана — та же кнопка */
+      const key = (cls || '') + '|' + title, same = this.pageKey === key;
+      const act = document.activeElement, inTabs = !!(act && act.closest && act.closest('.subnav'));
+      const sig = this.kbd && same && !inTabs ? this.focusSig(act) : null;
       const el = this.show(`
         <header class="apron">
           <button class="btn back" data-back><span aria-hidden="true">←</span> ${esc(backLabel || 'Назад')}</button>
           <div class="apron-title">${kicker ? `<small>${kicker}</small>` : ''}<h1>${title}</h1></div>
           <div class="spacer"></div>${right === undefined ? this.wallet() : right}
         </header>
-        <main class="scr-body">${body}</main>
+        ${tabs ? this.tabBar(tabs) : ''}
+        <main class="scr-body" ${tabs ? 'role="tabpanel"' : ''}>${body}</main>
         ${foot ? `<footer class="scr-foot">${foot}</footer>` : ''}`, 'page ' + (cls || ''));
       $('[data-back]', el).onclick = back || (() => this.showMenu());
+      if (tabs) this.wireTabs(el, tabs);
+      this.pageKey = key;
+      if (this.kbd) {
+        let f = null;
+        if (sig) { try { f = $(sig, el); } catch (e) { f = null; } }
+        if (!f && (inTabs || !same)) f = $('.subnav [aria-selected="true"]', el) || $('[data-back]', el);
+        if (f) setTimeout(() => f.isConnected && f.focus({ preventScroll: true }), 20);
+      }
       return el;
+    }
+    focusSig(a) {
+      if (!a || !this.screens.contains(a) || a === document.body) return null;
+      if (a.id) return '#' + CSS.escape(a.id);
+      const d = Array.from(a.attributes).filter((x) => x.name.startsWith('data-'));
+      return d.length ? a.tagName.toLowerCase() + d.map((x) => `[${x.name}="${CSS.escape(x.value)}"]`).join('') : null;
+    }
+    tabBar(t) {
+      return `<nav class="subnav" role="tablist" aria-label="Вкладки">${t.items.map(([id, ic, label, badge]) => `
+        <button role="tab" class="tab ${id === t.on ? 'on' : ''}" data-tab="${esc(id)}" aria-selected="${id === t.on}" tabindex="${id === t.on ? 0 : -1}">
+          <span class="tab-ic" aria-hidden="true">${ic}</span><span>${esc(label)}</span>${badge ? `<span class="badge" aria-label="${esc(badge)}" title="${esc(badge)}">!</span>` : ''}</button>`).join('')}</nav>`;
+    }
+    /* вкладки: щелчок, стрелки ← → и Home/End, как в обычных программах */
+    wireTabs(el, t) {
+      const bar = $('.subnav', el); if (!bar) return;
+      const list = $$('[data-tab]', bar);
+      bar.addEventListener('click', (e) => { const b = e.target.closest('[data-tab]'); if (b && b.dataset.tab !== t.on) t.go(b.dataset.tab); });
+      bar.addEventListener('keydown', (e) => {
+        const i = list.indexOf(document.activeElement); if (i < 0) return;
+        let j = -1;
+        if (e.code === 'ArrowRight') j = (i + 1) % list.length;
+        if (e.code === 'ArrowLeft') j = (i - 1 + list.length) % list.length;
+        if (e.code === 'Home') j = 0;
+        if (e.code === 'End') j = list.length - 1;
+        if (j < 0) return;
+        e.preventDefault(); e.stopPropagation();
+        this.kbd = true; t.go(list[j].dataset.tab);
+      });
+      const on = $('.tab.on', bar);
+      if (on && bar.scrollWidth > bar.clientWidth) bar.scrollLeft = Math.max(0, on.offsetLeft - (bar.clientWidth - on.offsetWidth) / 2);
     }
     /* окно поверх экрана; закрывается по Esc, по фону и по [data-close] */
     modal(html, cls = '') {
@@ -174,6 +244,7 @@
     toastMenu(t) {
       $$('.menu-toast').forEach((x) => x.remove());
       const d = document.createElement('div'); d.className = 'menu-toast'; d.setAttribute('role', 'status'); d.textContent = t;
+      if ($('#screens .home') && !$('#ui').classList.contains('hidden')) d.classList.add('top');   // на главном внизу док — сообщение показываем сверху
       document.body.appendChild(d); setTimeout(() => d.remove(), 2800);
     }
 
@@ -243,7 +314,9 @@
       const profs = Save.profiles().slice().sort((a, b) => (b.updated || 0) - (a.updated || 0));
       const yandex = Save.isYandex();
       const total = MISSIONS.length;
+      const canBack = !!(Save.current() && profs.length);   // пришли из кабинета «Сменить пилота» — можно вернуться
       const el = this.show(`
+        ${canBack ? '<header class="apron login-top"><button class="btn back" data-back><span aria-hidden="true">←</span> Назад</button><div class="apron-title"><small>Выбери пилота или добавь нового</small><h1>Сменить пилота</h1></div></header>' : ''}
         <div class="login">
           <section class="login-hero">
             <div class="logo">${LOGO}</div>
@@ -281,6 +354,10 @@
       $('#havecode').onclick = () => this.importDialog();
       if ($('#yalogin')) $('#yalogin').onclick = async () => { if (await Save.yandexLogin()) this.afterLogin(); };
       if (!profs.length) setTimeout(() => $('#newname') && $('#newname').focus(), 50);
+      if (canBack) {
+        $('[data-back]', el).onclick = () => this.showPilot();
+        if (this.kbd) setTimeout(() => { const b = $('[data-back]', el); if (b && b.isConnected) b.focus({ preventScroll: true }); }, 20);
+      }
     }
 
     afterLogin(isNew) {
@@ -321,22 +398,28 @@
       if (!p) return this.showLogin();
       const pr = this.progress(), next = pr.next;
       const hasGlobe = !!(window.Globe && Globe.mount && window.THREE);
-      const acts = [['missions', '🗺', 'Карта миссий'], ['shop', '🛩', 'Ангар'], ['free', '☁️', 'Свободный полёт'], ['route', '🌐', 'Перелёт'], ['quiz', '🧩', 'Задачки'], ['log', '📒', 'Журнал'], ['profile', '🪪', 'Профиль']]
-        .concat((UI.homeActions || []).map((a) => ['x:' + a.id, a.icon, a.label]));
+      /* Четыре раздела в доке. Пятый — «Пилот» — открывается плашкой пилота слева вверху (один вход, без дублей). */
+      const planes = AIRCRAFT_ORDER.filter((k) => AIRCRAFT[k]), own = planes.filter((k) => Save.hasPlane(k)).length;
+      const nFly = cityList().filter(flyable).length;
+      const meta = (text, k) => `<span class="dock-meta">${k === undefined ? '<span class="pbar" style="visibility:hidden"></span>' : `<span class="pbar"><i style="width:${k}%"></i></span>`}<small>${text}</small></span>`;
+      const acts = [['missions', '🗺', 'Миссии', meta(`${pr.done} из ${pr.total}`, pct(pr.done, pr.total)), 'Карта миссий: главы, экзамены и твой прогресс'],
+        ['fly', '🛫', 'Полёт', meta(`${nFly} ${nFly % 10 === 1 && nFly % 100 !== 11 ? 'город' : nFly % 10 >= 2 && nFly % 10 <= 4 && (nFly % 100 < 10 || nFly % 100 >= 20) ? 'города' : 'городов'}`), 'Свободный полёт над городом и перелёты между странами'],
+        ['shop', '🛩', 'Ангар', meta(`${own} из ${planes.length}`, pct(own, planes.length)), 'Самолёты, их настоящие 3D-модели и раскраски'],
+        ['quiz', '🧩', 'Задачки', meta('+10 🪙 за ответ'), 'Задачки за монеты: шахматы, математика, русский, окружающий мир']]
+        .concat((UI.homeActions || []).map((a) => ['x:' + a.id, a.icon, a.label, meta(a.meta || '&nbsp;'), a.title || a.label]));
+      const alert = this.pilotAlert(p);
       const el = this.show(`
         <div class="home ${hasGlobe ? 'has-globe' : 'no-globe'}">
           <div class="home-globe" id="home-globe"></div>
           <header class="apron home-top">
-            <button class="pilot-chip" data-go="profile" title="Профиль пилота">${avatar(p)}<span><b>${esc(p.name)}</b><small>${esc(this.rankOf(p))}</small></span></button>
-            <div class="meter" title="Общий прогресс"><span>Пройдено <b>${pr.done}</b> из ${pr.total}</span><div class="pbar"><i style="width:${pct(pr.done, pr.total)}%"></i></div></div>
-            <div class="wallet"><span class="w-coin" title="Монеты — трать в ангаре">🪙 <b>${num(p.coins || 0)}</b></span><span class="w-star" title="Звёзды за миссии">★ <b>${pr.stars}</b><small>/${pr.total * 3}</small></span></div>
+            <button class="pilot-chip" data-go="pilot" title="Кабинет пилота: удостоверение, паспорт, достижения, журнал и код пилота" aria-label="Кабинет пилота ${esc(p.name)}${alert ? '. ' + esc(alert) : ''}">
+              ${avatar(p)}<span class="pc-txt"><b>${esc(p.name)}</b><small>${esc(this.rankOf(p))}</small></span><span class="pc-go" aria-hidden="true">›</span>${alert ? `<span class="badge" title="${esc(alert)}">!</span>` : ''}</button>
+            <div class="wallet"><span class="w-coin" title="Монеты: получай за миссии и задачки, трать в ангаре">🪙 <b>${num(p.coins || 0)}</b></span><span class="w-star" title="Звёзды за миссии">★ <b>${pr.stars}</b><small>/${pr.total * 3}</small></span></div>
             <div class="spacer"></div>
-            <button class="ibtn" data-go="help" aria-label="Клавиши управления" title="Клавиши управления">🎮</button>
-            <button class="ibtn" data-go="settings" aria-label="Настройки" title="Настройки">⚙</button>
-            <button class="ibtn" data-go="logout" aria-label="Сменить пилота" title="Сменить пилота">⇄</button>
+            <button class="btn small top-btn" data-go="settings" title="Настройки: графика, звук, помощники, клавиши"><span aria-hidden="true">⚙️</span><span class="tb-l">Настройки</span></button>
           </header>
           <section class="home-next">
-            ${Save.needsBackup() ? `<div class="backup-hint" id="backup-hint"><span>🔑 Сохрани код пилота — прогресс не потеряется</span><button class="btn small primary" data-go="backup">Сохранить</button><button class="ibtn small" data-go="snooze" aria-label="Скрыть подсказку">✕</button></div>` : ''}
+            <div class="home-notes" id="home-notes"></div>
             <div class="ticket-wrap"><div class="ticket next-ticket">
               ${next ? `
               <div class="tk-main">
@@ -351,23 +434,17 @@
             </div></div>
           </section>
           <aside class="home-side" id="home-side"></aside>
-          <nav class="dock" aria-label="Разделы игры">${acts.map(([k, ic, l]) => `<button class="dock-btn" data-go="${esc(k)}"><span class="dock-ic" aria-hidden="true">${ic}</span><span>${esc(l)}</span></button>`).join('')}</nav>
+          <nav class="dock" aria-label="Разделы игры">${acts.map(([k, ic, l, meta, tip]) => `<button class="dock-btn" data-go="${esc(k)}" title="${esc(tip)}"><span class="dock-ic" aria-hidden="true">${ic}</span><span class="dock-l">${esc(l)}</span>${meta}</button>`).join('')}</nav>
         </div>`, 'home-screen');
       el.addEventListener('click', (e) => {
         const b = e.target.closest('[data-go]'); if (!b) return;
         const go = b.dataset.go;
         if (go === 'missions') this.showMissions();
         if (go === 'shop') this.showShop();
-        if (go === 'quiz') this.g.quiz.show(true);
-        if (go === 'free') { p.free.mode = 'city'; this.showFree(); }
-        if (go === 'route') { p.free.mode = 'route'; this.showFree(); }
-        if (go === 'log') this.showLog();
-        if (go === 'profile') this.showProfile();
+        if (go === 'quiz') this.openQuiz();
+        if (go === 'fly' || go === 'free') this.showFree();
+        if (go === 'pilot') this.showPilot();
         if (go === 'settings') this.showSettings();
-        if (go === 'help') this.toggleHelp(true);
-        if (go === 'logout') this.showLogin();
-        if (go === 'backup') this.exportDialog();
-        if (go === 'snooze') { Save.snoozeBackup(); $('#backup-hint').remove(); }
         if (go.startsWith('x:')) { const a = (UI.homeActions || []).find((x) => 'x:' + x.id === go); if (a) a.run(this); }
       });
       if ($('#continue')) $('#continue').onclick = () => this.showBrief(next);
@@ -407,16 +484,44 @@
         <div class="city-head"><span class="city-flag">${esc(C.flag || '🏙')}</span><div><h2>${esc(C.name)}</h2><small>${esc(C.country || '')}</small></div></div>
         <p class="city-sub">${esc(C.sub || '')}</p>
         ${s.total ? `<div class="city-prog"><div class="row-between"><span>Пройдено <b>${s.done}</b> из ${s.total}</span><span class="st">★ ${s.stars}<small>/${s.total * 3}</small></span></div><div class="pbar"><i style="width:${pct(s.done, s.total)}%"></i></div></div>` : '<p class="hint">Миссий в этом городе пока нет — зато можно полетать свободно.</p>'}
-        ${cityNext ? `<button class="btn primary wide" id="city-fly">✈ ${esc(cityNext.title)}</button>` : ''}
+        ${cityNext ? `<button class="btn primary wide" id="city-fly" title="Следующая миссия в этом городе">✈ ${esc(cityNext.title)}</button>` : ''}
         ${s.total ? '<button class="btn wide" id="city-missions">🗺 Миссии города</button>' : ''}
-        ${flyable(sel) ? '<button class="btn wide" id="city-free">☁️ Свободный полёт здесь</button><button class="btn wide" id="city-route">🌐 Перелёт отсюда</button>' : ''}
-        ${rts.length ? `<div class="city-routes"><h3>Перелёты</h3>${rts.map((m) => `<button class="route-row ${pr.st[m.id].done ? 'done' : pr.st[m.id].open ? 'open' : 'lock'}" data-m="${esc(m.id)}"><span>${esc(cityOf(m.city).name)} → ${esc(cityOf(m.to).name)}</span><span>${pr.st[m.id].done ? '✓' : pr.st[m.id].open ? '✈' : '🔒'}</span></button>`).join('')}</div>` : ''}`;
+        ${flyable(sel) ? '<button class="btn wide" id="city-free" title="Свободный полёт или перелёт — город уже выбран">🛫 Полететь отсюда</button>' : ''}
+        ${rts.length ? `<div class="city-routes"><h3>Перелёты-миссии</h3>${rts.map((m) => `<button class="route-row ${pr.st[m.id].done ? 'done' : pr.st[m.id].open ? 'open' : 'lock'}" data-m="${esc(m.id)}"><span>${esc(cityOf(m.city).name)} → ${esc(cityOf(m.to).name)}</span><span>${pr.st[m.id].done ? '✓' : pr.st[m.id].open ? '✈' : '🔒'}</span></button>`).join('')}</div>` : ''}`;
       $('#city-back').onclick = () => this.homeCities(null);
       if ($('#city-fly')) $('#city-fly').onclick = () => this.showBrief(cityNext);
       if ($('#city-missions')) $('#city-missions').onclick = () => this.showMissions({ city: sel });
-      if ($('#city-free')) $('#city-free').onclick = () => { p.free.mode = 'city'; p.free.city = sel; Save.persist(); this.showFree(); };
-      if ($('#city-route')) $('#city-route').onclick = () => { p.free.mode = 'route'; p.free.city = sel; if (p.free.to === sel) p.free.to = ''; Save.persist(); this.showFree(); };
+      if ($('#city-free')) $('#city-free').onclick = () => { p.free.city = sel; if (p.free.to === sel) p.free.to = ''; Save.persist(); this.showFree(); };
       $$('[data-m]', side).forEach((b) => (b.onclick = () => { const m = MISSIONS.find((x) => x.id === b.dataset.m); if (pr.st[m.id].open) this.showBrief(m); else this.toastMenu('🔒 ' + this.lockReason(m)); }));
+      if (this.kbd) setTimeout(() => { const b = $('#city-back'); if (b) b.focus({ preventScroll: true }); }, 20);
+    }
+
+    /* что ждёт пилота в кабинете: напоминание о коде, новые штампы — показываем значком «!» на плашке */
+    pilotAlert(p) {
+      p = p || Save.current(); if (!p) return '';
+      const out = [];
+      if (Save.needsBackup()) out.push('Сохрани код пилота, чтобы прогресс не потерялся');
+      try {
+        const x = window.Extras && Extras.data && Extras.data(p);
+        if (x && Object.values(x.stamps || {}).some((s) => s && s.seen === false)) out.push('Новый штамп в паспорте');
+      } catch (e) { /* модуль дополнений не загружен */ }
+      return out.join('. ');
+    }
+
+    /* задачки с главного экрана; когда окно закроется — обновить монеты в шапке */
+    openQuiz() {
+      const q = this.g.quiz; if (!q) return;
+      q.show(true);
+      const box = document.getElementById('quiz'); if (!box || !window.MutationObserver) return;
+      const mo = new MutationObserver(() => {
+        if (!box.classList.contains('hidden')) return;
+        mo.disconnect();
+        const w = $('.home-top .wallet'), p = Save.current();
+        if (w && p) { const c = $('.w-coin b', w); if (c) c.textContent = num(p.coins || 0); }
+        if (this.kbd) { const b = $('.dock-btn[data-go="quiz"]'); if (b) b.focus({ preventScroll: true }); }
+      });
+      mo.observe(box, { attributes: true, attributeFilter: ['class'] });
+      this.cleanups.push(() => mo.disconnect());
     }
 
     /* ---------- карта миссий ---------- */
@@ -617,7 +722,7 @@
               ${res.success && next ? '<button class="btn primary big" id="next">Следующая миссия ✈</button>' : ''}
               <button class="btn ${res.success && next ? '' : 'primary big'}" id="retry">${res.success ? 'Улучшить результат' : 'Попробовать снова'}</button>
               <button class="btn" id="tomap">🗺 Карта миссий</button>
-              <button class="btn ghost" id="menu">Домой</button>
+              <button class="btn ghost" id="menu">На главный экран</button>
             </div>
           </div>
         </div>`, 'center-screen');
@@ -811,10 +916,10 @@
       const hasGlobe = route && !!(window.Globe && Globe.mount && window.THREE);
       const planes = AIRCRAFT_ORDER.filter((k) => AIRCRAFT[k]);
       const el = this.page({
-        title: route ? 'Перелёт между городами' : 'Свободный полёт', cls: 'free-screen',
+        title: 'Полёт', cls: 'free-screen',
         kicker: route ? 'Взлетай в одном городе и лети в другой' : 'Без заданий: летай где хочешь',
+        tabs: canRoute ? { items: [['city', '☁️', 'Над городом'], ['route', '🌐', 'Перелёт между городами']], on: route ? 'route' : 'city', go: (id) => { f.mode = id; Save.persist(); this.showFree(); } } : null,
         body: `
-          ${canRoute ? `<div class="tabs" role="tablist"><button role="tab" class="${route ? '' : 'on'}" data-mode="city" aria-selected="${!route}">☁️ Над городом</button><button role="tab" class="${route ? 'on' : ''}" data-mode="route" aria-selected="${route}">🌐 Перелёт между городами</button></div>` : ''}
           <div class="free ${route ? 'is-route' : ''}">
             <section class="panel">
               <h3>${route ? 'Откуда' : 'Город'}</h3><div class="opts">${cities.map((c) => cityOpt('city', c)).join('')}</div>
@@ -835,7 +940,6 @@
         foot: `<span class="foot-note">${route ? `${esc(cityOf(f.city).name)} → ${esc(cityOf(f.to).name)} · ${esc(d.short)}` : `${esc(cityOf(f.city).name)} · ${esc(d.short)}`}</span><button class="btn primary big" id="fly">${route ? 'В путь ✈' : 'Взлетать ✈'}</button>`,
       });
       el.addEventListener('click', (e) => {
-        const t = e.target.closest('[data-mode]'); if (t) { f.mode = t.dataset.mode; Save.persist(); return this.showFree(); }
         const o = e.target.closest('.opt'); if (!o) return;
         if (o.classList.contains('locked')) { this.toastMenu('Этот самолёт можно купить в ангаре за монеты'); return; }
         const k = o.dataset.k; let v = o.dataset.v;
@@ -877,15 +981,64 @@
       this.g.startFlight(cfg);
     }
 
-    /* ---------- журнал пилота ---------- */
+    /* ---------- кабинет пилота: всё о пилоте на одном экране, вкладками ----------
+       Удостоверение · Паспорт · Достижения · Журнал · Находки (если в игре есть пасхалки) · Код пилота.
+       Вход один — плашка пилота на главном экране. */
+    eggList() { return Array.isArray(window.EasterEggs) ? window.EasterEggs.filter((e) => e && e.id) : []; }
+    eggsFound(p) {
+      p = p || Save.current(); const out = {};
+      try { const x = window.Extras && Extras.data && Extras.data(p); if (x && x.eggs) Object.assign(out, x.eggs); } catch (e) { /* модуль дополнений не загружен */ }
+      if (p && p.eggs && typeof p.eggs === 'object') Object.assign(out, p.eggs);
+      return out;
+    }
+    pilotTabs(on) {
+      const X = window.Extras, p = Save.current();
+      let freshStamp = false;
+      try { const x = X && X.data && X.data(p); freshStamp = !!(x && Object.values(x.stamps || {}).some((s) => s && s.seen === false)); } catch (e) { freshStamp = false; }
+      const items = [['licence', '🪪', 'Удостоверение']];
+      if (X && X.showPassport) items.push(['passport', '🛂', 'Паспорт', freshStamp ? 'Новый штамп' : '']);
+      if (X && X.showAchievements) items.push(['ach', '🏅', 'Достижения']);
+      items.push(['log', '📒', 'Журнал']);
+      if (this.eggList().length) items.push(['eggs', '🔎', 'Находки']);
+      items.push(['code', '🔑', 'Код пилота', Save.needsBackup() ? 'Код ещё не сохранён' : '']);
+      return { items, on, go: (id) => this.showPilot(id) };
+    }
+    /* страница кабинета: общая шапка и вкладки; этим пользуются и паспорт с достижениями из js/extras.js */
+    pilotPage(tab, { body, cls }) {
+      const p = Save.current();
+      this.pilotTab = tab;
+      const el = this.page({
+        title: 'Пилот', kicker: esc(p.name) + ' · ' + esc(this.rankOf(p)), cls: 'pilot-screen ' + (cls || ''),
+        right: '<button class="btn small" data-switch title="Выбрать другого пилота или добавить нового"><span aria-hidden="true">⇄</span> Сменить пилота</button>',
+        tabs: this.pilotTabs(tab), body,
+      });
+      $('[data-switch]', el).onclick = () => this.showLogin();
+      return el;
+    }
+    showPilot(tab) {
+      this.showUI(true);
+      const p = Save.current(); if (!p) return this.showLogin();
+      const ok = this.pilotTabs().items.map((i) => i[0]);
+      tab = tab || this.pilotTab || 'licence';
+      if (!ok.includes(tab)) tab = 'licence';
+      if (tab === 'passport') return Extras.showPassport(this);
+      if (tab === 'ach') return Extras.showAchievements(this);
+      if (tab === 'log') return this.showLog();
+      if (tab === 'eggs') return this.showEggs();
+      if (tab === 'code') return this.showCode();
+      return this.showProfile();
+    }
+
+    /* вкладка «Журнал»: налёт, записи о миссиях, звания */
     showLog() {
       this.showUI(true);
-      const p = Save.current(), L = p.log, pr = this.progress();
+      const p = Save.current(); if (!p) return this.showLogin();
+      const L = p.log, pr = this.progress();
       const flown = AIRCRAFT_ORDER.filter((k) => AIRCRAFT[k] && (L.byAircraft[k] || 0) > 0);
       const rows = MISSIONS.filter((m) => p.missions[m.id]).map((m) => { const r = p.missions[m.id]; return `<tr><td class="mono">${esc(this.missionNo(m))}</td><td>${esc(m.title)}<small>${esc(cityOf(m.city).name)} · ${esc(planeOf(m.aircraft).short)}</small></td><td class="stars-line">${stars(r.stars || 0)}</td><td class="mono">${r.best || '—'}</td><td class="mono">${r.attempts || 0}</td></tr>`; }).join('');
       const ranks = CHAPTERS.filter((c) => c.rank).map((c) => { const ex = MISSIONS.find((m) => m.chapter === c.id && m.exam); const ok = ex && pr.st[ex.id].done; return `<li class="${ok ? 'done' : ''}"><span>${ok ? '🎖' : '○'}</span><b>${esc(c.rank)}</b><small>глава ${c.id} · ${esc(c.title)}</small></li>`; }).join('');
-      this.page({
-        title: 'Журнал пилота', cls: 'log-screen', kicker: esc(p.name) + ' · ' + esc(this.rankOf(p)),
+      this.pilotPage('log', {
+        cls: 'log-screen',
         body: `
           <div class="stats">
             <div class="stat"><b>${this.hours(L.seconds)}</b><span>в небе</span></div>
@@ -905,16 +1058,21 @@
       });
     }
 
-    /* ---------- профиль пилота и перенос на другое устройство ---------- */
+    /* вкладка «Удостоверение»: имя, звание, итоги, цвет и значок */
     showProfile() {
       this.showUI(true);
       const p = Save.current();
       if (!p) return this.showLogin();
       const pr = this.progress(), L = p.log;
-      const since = pr.done - ((p.backup && p.backup.done) || 0);
-      const when = p.backup && p.backup.at ? new Date(p.backup.at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) : '';
-      const el = this.page({
-        title: 'Профиль пилота', cls: 'profile-screen',
+      const nextRank = CHAPTERS.find((c) => { if (!c.rank) return false; const ex = MISSIONS.find((m) => m.chapter === c.id && m.exam); return ex && !pr.st[ex.id].done; });
+      let medals = '', stampsRow = '';
+      try {
+        const X = window.Extras, x = X && X.data && X.data(p);
+        if (x && X.achievements) medals = `<div><dt>Медали</dt><dd>🏅 ${X.achievements.filter((a) => x.ach[a[0]]).length} из ${X.achievements.length}</dd></div>`;
+        if (x) stampsRow = `<div><dt>Штампы</dt><dd>🛂 ${cityList().filter((c) => x.stamps[c]).length} из ${cityList().length}</dd></div>`;
+      } catch (e) { /* модуль дополнений не загружен */ }
+      const el = this.pilotPage('licence', {
+        cls: 'profile-screen',
         body: `
           <div class="profile-cols">
             <section class="licence">
@@ -924,10 +1082,12 @@
                 <div class="lic-info">
                   <label class="field"><span>Имя пилота</span><span class="field-row"><input type="text" id="pname" maxlength="24" value="${esc(p.name)}" autocomplete="off"><button class="btn small" id="psave">Сохранить</button></span></label>
                   <div class="lic-rank">🎖 ${esc(this.rankOf(p))}</div>
+                  ${nextRank ? `<div class="lic-next">Следующее звание — «${esc(nextRank.rank)}»: сдай экзамен главы ${nextRank.id}.</div>` : ''}
                   <dl class="specs">
                     <div><dt>Миссии</dt><dd>${pr.done} из ${pr.total}</dd></div><div><dt>Звёзды</dt><dd>★ ${pr.stars} из ${pr.total * 3}</dd></div>
                     <div><dt>Монеты</dt><dd>🪙 ${num(p.coins || 0)}</dd></div><div><dt>В небе</dt><dd>${this.hours(L.seconds)}</dd></div>
                     <div><dt>Посадок</dt><dd>${L.landings}</dd></div><div><dt>Самолётов</dt><dd>${AIRCRAFT_ORDER.filter((k) => Save.hasPlane(k)).length} из ${AIRCRAFT_ORDER.length}</dd></div>
+                    ${medals}${stampsRow}
                   </dl>
                 </div>
               </div>
@@ -935,17 +1095,12 @@
             </section>
             <div class="profile-side">
               <section class="panel">
-                <h3>Цвет и значок</h3>
-                <div class="pick-row" role="group" aria-label="Цвет">${Save.COLORS.map((c) => `<button class="color-dot ${p.color === c ? 'on' : ''}" data-color="${c}" style="background:${c}" aria-label="Цвет" aria-pressed="${p.color === c}"></button>`).join('')}</div>
-                <div class="pick-row" role="group" aria-label="Значок">${Save.AVATARS.map((a) => `<button class="icon-dot ${(p.avatar || '') === a ? 'on' : ''}" data-avatar="${a}" aria-pressed="${(p.avatar || '') === a}">${a || esc((p.name[0] || 'П').toUpperCase())}</button>`).join('')}</div>
+                <h3>Цвет</h3>
+                <div class="pick-row" role="group" aria-label="Цвет">${Save.COLORS.map((c, i) => `<button class="color-dot ${p.color === c ? 'on' : ''}" data-color="${c}" style="background:${c}" aria-label="Цвет ${i + 1}" aria-pressed="${p.color === c}"></button>`).join('')}</div>
+                <h3>Значок</h3>
+                <div class="pick-row" role="group" aria-label="Значок">${Save.AVATARS.map((a) => `<button class="icon-dot ${(p.avatar || '') === a ? 'on' : ''}" data-avatar="${a}" aria-label="${a ? 'Значок ' + a : 'Первая буква имени'}" aria-pressed="${(p.avatar || '') === a}">${a || esc((p.name[0] || 'П').toUpperCase())}</button>`).join('')}</div>
               </section>
-              <section class="panel transfer">
-                <h3>🔑 Код пилота</h3>
-                <p>Код пилота — это весь твой прогресс в одной строчке. Сохрани его и введи на другом устройстве: все миссии, звёзды, монеты и самолёты появятся там.</p>
-                <p class="hint">${when ? `Код сохраняли ${when}.${since > 0 ? ` С тех пор пройдено новых миссий: ${since}.` : ' Он свежий.'}` : 'Код ещё ни разу не сохраняли.'}</p>
-                <div class="dlg-actions"><button class="btn primary" id="pexport">Перенести на другое устройство</button><button class="btn" id="pimport">У меня есть код</button></div>
-              </section>
-              <section class="panel"><div class="dlg-actions"><button class="btn" id="pswitch">⇄ Сменить пилота</button><button class="btn danger" id="pdel">Удалить пилота</button></div></section>
+              ${Save.needsBackup() ? `<button class="notice warn" data-tab-go="code"><span aria-hidden="true">🔑</span><span><b>Сохрани код пилота</b><small>Тогда прогресс не потеряется и откроется на другом устройстве.</small></span><span aria-hidden="true">›</span></button>` : ''}
             </div>
           </div>`,
       });
@@ -954,12 +1109,61 @@
       $('#pname', el).addEventListener('keydown', (e) => { if (e.key === 'Enter') saveName(); });
       $$('[data-color]', el).forEach((b) => (b.onclick = () => { Save.setLook(p.id, b.dataset.color); this.showProfile(); }));
       $$('[data-avatar]', el).forEach((b) => (b.onclick = () => { Save.setLook(p.id, null, b.dataset.avatar); this.showProfile(); }));
-      $('#pexport', el).onclick = () => this.exportDialog(() => this.showProfile());
+      const ng = $('[data-tab-go]', el); if (ng) ng.onclick = () => this.showPilot(ng.dataset.tabGo);
+    }
+
+    /* вкладка «Код пилота»: перенос на другое устройство, вход по коду, удаление пилота */
+    showCode() {
+      this.showUI(true);
+      const p = Save.current(); if (!p) return this.showLogin();
+      const pr = this.progress(), needs = Save.needsBackup();
+      const since = pr.done - ((p.backup && p.backup.done) || 0);
+      const when = p.backup && p.backup.at ? new Date(p.backup.at).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) : '';
+      const el = this.pilotPage('code', {
+        cls: 'code-screen',
+        body: `
+          <div class="code-cols">
+            <section class="panel transfer">
+              ${needs ? '<div class="notice warn static"><span aria-hidden="true">🔑</span><span><b>Код ещё не сохранён</b><small>Сохрани его — тогда прогресс не потеряется, даже если браузер очистится.</small></span></div>' : ''}
+              <h3>🔑 Код пилота</h3>
+              <p>Код пилота — это весь твой прогресс в одной строчке. Сохрани его и введи на другом устройстве: все миссии, звёзды, монеты и самолёты появятся там.</p>
+              <p class="hint">${when ? `Код сохраняли ${when}.${since > 0 ? ` С тех пор пройдено новых миссий: ${since}.` : ' Он свежий.'}` : 'Код ещё ни разу не сохраняли.'}</p>
+              <div class="dlg-actions"><button class="btn primary" id="pexport">Сохранить код и перенести</button><button class="btn" id="pimport">У меня есть код</button>${needs ? '<button class="btn ghost" id="psnooze">Напомнить позже</button>' : ''}</div>
+            </section>
+            <section class="panel">
+              <h3>Пилоты на этом устройстве</h3>
+              <p>Играете вдвоём или втроём? У каждого свой пилот и свой прогресс. Выбрать другого пилота или добавить нового — кнопка «Сменить пилота» вверху справа.</p>
+              <p class="hint">Удалить можно только этого пилота. Перед удалением сохрани код — по нему пилота можно вернуть.</p>
+              <div class="dlg-actions"><button class="btn danger" id="pdel">Удалить пилота «${esc(p.name)}»</button></div>
+            </section>
+          </div>`,
+      });
+      $('#pexport', el).onclick = () => this.exportDialog(() => this.showCode());
       $('#pimport', el).onclick = () => this.importDialog();
-      $('#pswitch', el).onclick = () => this.showLogin();
+      if ($('#psnooze', el)) $('#psnooze', el).onclick = () => { Save.snoozeBackup(); this.toastMenu('Хорошо, напомню, когда пройдёшь новые миссии'); this.showCode(); };
       $('#pdel', el).onclick = async () => {
         if (await this.ask('Удалить пилота?', `Пилот «${p.name}» и весь его прогресс исчезнут с этого устройства. Если хочешь вернуть его потом — сначала сохрани код пилота.`, [['no', 'Оставить', 'primary'], ['yes', 'Удалить навсегда', 'danger']]) === 'yes') { Save.remove(p.id); this.showLogin(); }
       };
+    }
+
+    /* вкладка «Находки»: пасхалки городов (список задаёт js/landmarks.js в window.EasterEggs) */
+    showEggs() {
+      this.showUI(true);
+      const p = Save.current(); if (!p) return this.showLogin();
+      const all = this.eggList(), got = this.eggsFound(p);
+      const n = all.filter((e) => got[e.id]).length;
+      const byCity = {};
+      all.forEach((e) => { (byCity[e.city] = byCity[e.city] || []).push(e); });
+      const order = cityList().filter((c) => byCity[c]).concat(Object.keys(byCity).filter((c) => !CITIES[c]));
+      const when = (v) => (typeof v === 'number' && v > 1e12 ? new Date(v).toLocaleDateString('ru-RU', { day: 'numeric', month: 'long' }) : '');
+      this.pilotPage('eggs', {
+        cls: 'eggs-screen',
+        body: `
+          <div class="x-ach-top"><div class="x-ach-meter"><span>Найдено <b>${n}</b> из ${all.length}</span><div class="pbar big"><i style="width:${pct(n, all.length)}%"></i></div></div>
+            <p class="hint">Пасхалки — секреты, спрятанные в городах. Пролети рядом — и находка запишется сюда. Подсказки помогут искать.</p></div>
+          ${order.map((c) => `<section class="panel eggs-city"><h3>${esc(cityOf(c).flag || '')} ${esc(cityOf(c).name)} · ${byCity[c].filter((e) => got[e.id]).length} из ${byCity[c].length}</h3>
+            <div class="eggs-grid">${byCity[c].map((e) => { const ok = !!got[e.id]; return `<div class="egg ${ok ? 'got' : ''}"><span class="egg-ic" aria-hidden="true">${ok ? '🎉' : '❔'}</span><span class="egg-main"><b>${ok ? esc(e.name || 'Находка') : 'Ещё не найдено'}</b><small>${ok ? (when(got[e.id]) ? 'Найдено ' + when(got[e.id]) : 'Найдено') : 'Подсказка: ' + esc(e.hint || 'ищи над городом')}</small></span></div>`; }).join('')}</div></section>`).join('')}`,
+      });
     }
 
     /* окно «код пилота»: показать, скопировать, сохранить файлом */
@@ -1036,7 +1240,8 @@
       const seg = (k, title, sub, opts) => `<div class="set"><div class="lbl"><b>${title}</b><span>${sub}</span></div><div class="seg">${opts.map(([v, l]) => `<button class="${S[k] === v ? 'on' : ''}" data-s="${k}" data-v="${v}">${l}</button>`).join('')}</div></div>`;
       const y0 = $('#screens .settings') ? $('#screens .scr-body').scrollTop : 0;
       const el = this.page({
-        title: 'Настройки', cls: 'settings-screen', right: '', backLabel: this.settingsFromPause ? 'Вернуться в полёт' : 'Назад',
+        title: 'Настройки', cls: 'settings-screen', backLabel: this.settingsFromPause ? 'Вернуться в полёт' : 'Назад',
+        right: '<button class="btn small" id="set-keys" title="Все клавиши управления самолётом (F1)"><span aria-hidden="true">⌨️</span> Клавиши управления</button>',
         back: () => {
           if (this.settingsFromPause) { this.settingsFromPause = false; this.showUI(false); $('#pause').classList.remove('hidden'); }
           else this.showMenu();
@@ -1052,6 +1257,7 @@
           <h3>Графика и звук</h3>
           ${seg('quality', 'Качество графики', 'Если игра тормозит — выберите «Низкое».', [['low', 'Низкое'], ['medium', 'Среднее'], ['high', 'Высокое']])}
           ${seg('drawDistance', 'Дальность прорисовки', 'Сколько кварталов видно до горизонта.', [[12000, '12 км'], [22000, '22 км'], [40000, '40 км']])}
+          ${window.Post ? `<div class="set"><div class="lbl"><b>Кинокартинка</b><span>Свечение солнца и огней, живые цвета неба${S.quality === 'low' ? '. Работает при среднем и высоком качестве графики.' : '. Если игра тормозит — выключите.'}</span></div><button class="toggle ${S.cinematic !== false ? 'on' : ''}" data-cine role="switch" aria-checked="${S.cinematic !== false}" aria-label="Кинокартинка"></button></div>` : ''}
           <div class="set"><div class="lbl"><b>Громкость</b><span>Двигатель, ветер, сигнализация.</span></div><input type="range" min="0" max="1" step="0.05" value="${S.volume}" id="vol" aria-label="Громкость"></div>
           ${tg('voice', 'Голосовые оповещения', '«Bank angle», «Pull up», отсчёт высоты на посадке — как в настоящем самолёте.')}
           <h3>Задачки во время полёта</h3>
@@ -1064,6 +1270,8 @@
         </div>`,
       });
       $('.scr-body', el).scrollTop = y0;
+      $('#set-keys', el).onclick = () => this.toggleHelp(true);
+      const cine = $('[data-cine]', el); if (cine) cine.onclick = () => { S.cinematic = S.cinematic === false; Save.persist(); this.showSettings(); };   // по умолчанию включена (js/post.js)
       $$('[data-t]', el).forEach((t) => t.addEventListener('click', () => { S[t.dataset.t] = !S[t.dataset.t]; Save.persist(); this.g.resize(); this.showSettings(); }));
       $$('[data-s]', el).forEach((b) => b.addEventListener('click', () => { const v = b.dataset.v; S[b.dataset.s] = isNaN(+v) ? v : +v; Save.persist(); this.g.resize(); if (this.g.world) this.g.world.settings = S; this.showSettings(); }));
       $$('[data-qk]', el).forEach((b) => b.addEventListener('click', () => { const k = b.dataset.qk; let a = S.quizKinds || []; a = a.includes(k) ? a.filter((x) => x !== k) : a.concat([k]); if (!a.length) a = [k]; S.quizKinds = a; Save.persist(); this.showSettings(); }));
@@ -1076,7 +1284,7 @@
       const show = on === undefined ? h.classList.contains('hidden') : on;
       if (!show) { h.classList.add('hidden'); return; }
       const sec = (t, rows) => `<div><h3>${t}</h3><div class="keys">${rows.map(([k, d]) => `<div class="key"><kbd>${k}</kbd><span>${d}</span></div>`).join('')}</div></div>`;
-      h.innerHTML = `<div class="help" role="dialog" aria-modal="true" aria-label="Управление"><div class="help-top"><h2>Управление</h2><button class="btn small" data-close>Закрыть · Esc</button></div>
+      h.innerHTML = `<div class="help" role="dialog" aria-modal="true" aria-label="Клавиши управления"><div class="help-top"><h2>⌨️ Клавиши управления</h2><button class="btn small" data-close>Закрыть <kbd>Esc</kbd></button></div>
         <p class="muted">Клавиши работают на любой раскладке. Поддерживается геймпад: левый стик — штурвал, курки — газ, бамперы — педали.</p>
         <div class="help-grid">
           ${sec('Штурвал', [['W / ↑', 'нос вниз (от себя)'], ['S / ↓', 'нос вверх (на себя)'], ['A / ←', 'крен влево'], ['D / →', 'крен вправо'], ['Q / E', 'педали: рыскание и руление'], ['[ / ]', 'триммер']])}
@@ -1088,6 +1296,7 @@
         </div>
         <div class="tip">Скорость — в узлах (1 узел ≈ 1,85 км/ч), высота — в футах (1 фут ≈ 0,3 м), вертикальная скорость — в футах в минуту. Так принято в авиации во всём мире.</div></div>`;
       h.classList.remove('hidden');
+      if (this.kbd) setTimeout(() => { const c = $('#help [data-close]'); if (c) c.focus({ preventScroll: true }); }, 30);
     }
 
     /* ---------- карта в полёте ---------- */
@@ -1130,7 +1339,7 @@
     loading(f, msg) { $('#ld-fill').style.width = Math.round(f * 100) + '%'; if (msg) $('#ld-msg').textContent = msg; }
     error(msg) {
       this.showUI(true);
-      const el = this.show(`<div class="db-card err"><h2>Что-то пошло не так</h2><p>${esc(msg)}</p><div class="db-actions"><button class="btn primary" id="b">Домой</button></div></div>`, 'center-screen');
+      const el = this.show(`<div class="db-card err"><h2>Что-то пошло не так</h2><p>${esc(msg)}</p><div class="db-actions"><button class="btn primary" id="b">На главный экран</button></div></div>`, 'center-screen');
       $('#b', el).onclick = () => this.showMenu();
     }
 
@@ -1144,7 +1353,7 @@
     crashFlash() { if (!reduced()) document.body.animate([{ filter: 'brightness(2)' }, { filter: 'none' }], { duration: 500 }); }
     freeCrash(reason) {
       const c = $('#crash');
-      c.innerHTML = `<div class="box"><h2>Авария</h2><p>${esc(reason)}</p><div class="dlg-actions"><button class="btn primary" id="cr-again">Ещё раз</button><button class="btn ghost" id="cr-menu">Домой</button></div></div>`;
+      c.innerHTML = `<div class="box"><h2>Авария</h2><p>${esc(reason)}</p><div class="dlg-actions"><button class="btn primary" id="cr-again">Ещё раз</button><button class="btn ghost" id="cr-menu">На главный экран</button></div></div>`;
       c.classList.remove('hidden');
       $('#cr-again').onclick = () => { c.classList.add('hidden'); this.g.exitFlight(); this.g.startFlight(this.g.cfg); };
       $('#cr-menu').onclick = () => { c.classList.add('hidden'); this.g.exitFlight(); this.showUI(true); this.showMenu(); };

@@ -191,6 +191,8 @@
       const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
       renderer.outputEncoding = THREE.sRGBEncoding;
       this.renderer = renderer;
+      // кинематографичная постобработка (js/post.js): перехватывает renderer.render для сцены мира; на low — выключена
+      this.post = window.Post ? Post.create(renderer, this) : null;
       this.scene = new THREE.Scene();
       this.cam = new THREE.PerspectiveCamera(62, 1, 1, 140000);
       this.camera = new CameraRig(this.cam, this);

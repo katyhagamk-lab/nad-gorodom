@@ -80,6 +80,185 @@
     return new THREE.Mesh(g, RUBBER());
   }
 
+  /* ---------- качество модели: low | medium | high (из настроек игрока, если не задано явно) ---------- */
+  function quality(opts) {
+    if (opts && opts.q) return opts.q;
+    try { const p = window.Save && Save.current && Save.current(); if (p && p.settings && p.settings.quality) return p.settings.quality; } catch (e) { /* профиля ещё нет */ }
+    return 'high';
+  }
+
+  /* ---------- объединение геометрии: сотня мелких деталей → по одной сетке на материал ---------- */
+  function flipWinding(g) {
+    const ix = g.index.array;
+    for (let i = 0; i < ix.length; i += 3) { const t = ix[i + 1]; ix[i + 1] = ix[i + 2]; ix[i + 2] = t; }
+  }
+  function prepGeo(g) {
+    if (!g.index) { const n = g.attributes.position.count, a = new (n > 65535 ? Uint32Array : Uint16Array)(n); for (let i = 0; i < n; i++) a[i] = i; g.setIndex(new THREE.BufferAttribute(a, 1)); }
+    if (!g.attributes.normal) g.computeVertexNormals();
+    if (!g.attributes.uv) g.setAttribute('uv', new THREE.Float32BufferAttribute(new Float32Array(g.attributes.position.count * 2), 2));
+    return g;
+  }
+  function mergeGeos(list, groups) {
+    let nv = 0, ni = 0;
+    for (const g of list) { prepGeo(g); nv += g.attributes.position.count; ni += g.index.count; }
+    const pos = new Float32Array(nv * 3), nor = new Float32Array(nv * 3), uv = new Float32Array(nv * 2), idx = new (nv > 65535 ? Uint32Array : Uint16Array)(ni);
+    const out = new THREE.BufferGeometry();
+    let ov = 0, oi = 0;
+    list.forEach((g, gi) => {
+      const p = g.attributes.position, n = g.attributes.normal, u = g.attributes.uv, ix = g.index.array, c = p.count;
+      for (let i = 0; i < c; i++) {
+        pos[(ov + i) * 3] = p.getX(i); pos[(ov + i) * 3 + 1] = p.getY(i); pos[(ov + i) * 3 + 2] = p.getZ(i);
+        nor[(ov + i) * 3] = n.getX(i); nor[(ov + i) * 3 + 1] = n.getY(i); nor[(ov + i) * 3 + 2] = n.getZ(i);
+        uv[(ov + i) * 2] = u.getX(i); uv[(ov + i) * 2 + 1] = u.getY(i);
+      }
+      for (let i = 0; i < ix.length; i++) idx[oi + i] = ix[i] + ov;
+      if (groups) out.addGroup(oi, ix.length, gi);
+      ov += c; oi += ix.length;
+    });
+    out.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+    out.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+    out.setAttribute('uv', new THREE.BufferAttribute(uv, 2));
+    out.setIndex(new THREE.BufferAttribute(idx, 1));
+    return out;
+  }
+  /* копилка деталей: add(сетка или группа в осях самолёта) … build() → одна сетка (несколько материалов — группами) */
+  class Bin {
+    constructor() { this.map = new Map(); this.n = 0; }
+    add(obj, parentM) {
+      if (!obj || obj.isSprite) return this;
+      obj.updateMatrix();
+      const m = parentM ? new THREE.Matrix4().multiplyMatrices(parentM, obj.matrix) : obj.matrix.clone();
+      if (obj.isMesh) this.addGeo(obj.geometry, obj.material, m);
+      for (const c of obj.children) this.add(c, m);
+      return this;
+    }
+    addGeo(g, mat, m) {
+      let list = this.map.get(mat); if (!list) this.map.set(mat, list = []);
+      const c = prepGeo(g.clone());
+      if (m) { c.applyMatrix4(m); if (m.determinant() < 0) flipWinding(c); }
+      list.push(c); this.n++;
+      return this;
+    }
+    build(name) {
+      const mats = [], geos = [];
+      for (const [mat, list] of this.map) { mats.push(mat); geos.push(list.length === 1 ? list[0] : mergeGeos(list)); }
+      this.map.clear();
+      if (!geos.length) return null;
+      const mesh = geos.length === 1 ? new THREE.Mesh(geos[0], mats[0]) : new THREE.Mesh(mergeGeos(geos, true), mats);
+      mesh.name = name || 'merged';
+      return mesh;
+    }
+  }
+
+  /* ---------- отражения неба на металле в полёте (в ангаре своё окружение) ---------- */
+  let SKY_ENV = null;
+  function skyEnv() {
+    if (SKY_ENV) return SKY_ENV;
+    const c = document.createElement('canvas'); c.width = 128; c.height = 64;
+    const g = c.getContext('2d');
+    const gr = g.createLinearGradient(0, 0, 0, 64);
+    gr.addColorStop(0, '#5f86c4'); gr.addColorStop(0.42, '#b9d0ea'); gr.addColorStop(0.5, '#e6eef6'); gr.addColorStop(0.53, '#8a8678'); gr.addColorStop(1, '#3d3a34');
+    g.fillStyle = gr; g.fillRect(0, 0, 128, 64);
+    SKY_ENV = new THREE.CanvasTexture(c);
+    SKY_ENV.mapping = THREE.EquirectangularReflectionMapping; SKY_ENV.encoding = THREE.sRGBEncoding;
+    SKY_ENV.userData = { shared: true };
+    return SKY_ENV;
+  }
+  function applyEnv(root, list) {
+    const env = skyEnv();
+    root.traverse((o) => {
+      if (!o.isMesh) return;
+      for (const m of Array.isArray(o.material) ? o.material : [o.material]) {
+        if (!m || !m.isMeshStandardMaterial || m.envMap || m.userData.envBase !== undefined) continue;
+        m.userData.envBase = m.envMapIntensity === 1 ? 0.85 : m.envMapIntensity;
+        if (list) list.push(m); else { m.envMap = env; m.needsUpdate = true; }
+      }
+    });
+  }
+
+  /* ---------- освобождение памяти видеокарты (общие ресурсы помечены userData.shared) ---------- */
+  function disposeTree(root) {
+    const seen = new Set();
+    const tex = (t) => { if (t && t.isTexture && !seen.has(t) && !(t.userData && t.userData.shared)) { seen.add(t); t.dispose(); } };
+    root.traverse((o) => {
+      if (o.geometry && !seen.has(o.geometry) && !(o.geometry.userData && o.geometry.userData.shared)) { seen.add(o.geometry); o.geometry.dispose(); }
+      const mats = Array.isArray(o.material) ? o.material : o.material ? [o.material] : [];
+      for (const m of mats) {
+        if (seen.has(m)) continue; seen.add(m);
+        for (const k of ['map', 'emissiveMap', 'alphaMap', 'normalMap', 'roughnessMap', 'metalnessMap']) tex(m[k]);
+        if (!(m.userData && m.userData.shared)) m.dispose();
+      }
+    });
+  }
+
+  /* ---------- настоящие 3D-модели из открытых источников (glTF/GLB, см. assets/models/README.md) ----------
+     Пока модель грузится, видна процедурная; если загрузка не удалась — процедурная остаётся навсегда.
+     По http модель читается из .glb, а при запуске из файла (file://) — из .glb.js (тот же GLB в base64). */
+  const ASSETS = {};
+  function registerAsset(id, def) { ASSETS[id] = Object.assign({ id, skins: ['classic'] }, def); }
+  function hasAsset(id, skin) { const a = ASSETS[id]; return !!a && !a.failed && (!a.skins || a.skins.includes(skin || 'classic')); }
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      const s = document.createElement('script');
+      s.src = src; s.async = true;
+      s.onload = () => res(); s.onerror = () => { s.remove(); rej(new Error('нет файла ' + src)); };
+      document.head.appendChild(s);
+    });
+  }
+  let loaderP = null;
+  function gltfLoader() {
+    if (THREE.GLTFLoader) return Promise.resolve();
+    if (!loaderP) loaderP = loadScript('js/vendor/GLTFLoader.js').then(() => { if (!THREE.GLTFLoader) throw new Error('загрузчик glTF не подключился'); });
+    return loaderP;
+  }
+  function b64ToBuffer(b64) { const bin = atob(b64), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u.buffer; }
+  function assetBuffer(a) {
+    const viaScript = () => loadScript(a.file + '.glb.js').then(() => {
+      const s = window.NG_MODELS && window.NG_MODELS[a.id];
+      if (!s) throw new Error('пустой файл ' + a.file + '.glb.js');
+      delete window.NG_MODELS[a.id];
+      return b64ToBuffer(s);
+    });
+    if (/^https?:$/.test(location.protocol) && typeof fetch === 'function') {
+      return fetch(a.file + '.glb').then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.arrayBuffer(); }).catch(viaScript);
+    }
+    return viaScript();
+  }
+  function loadTemplate(id) {
+    const a = ASSETS[id];
+    if (!a) return Promise.reject(new Error('нет модели ' + id));
+    if (!a.p) {
+      a.p = gltfLoader().then(() => assetBuffer(a)).then((buf) => new Promise((res, rej) => new THREE.GLTFLoader().parse(buf, '', res, rej))).then((gl) => {
+        const t = gl.scene;
+        t.traverse((o) => {
+          if (o.geometry) o.geometry.userData.shared = true;
+          for (const m of Array.isArray(o.material) ? o.material : o.material ? [o.material] : []) {
+            m.userData.shared = true;
+            for (const k of ['map', 'normalMap', 'roughnessMap', 'metalnessMap', 'emissiveMap']) if (m[k]) { m[k].userData.shared = true; m[k].anisotropy = 4; }
+          }
+        });
+        return t;
+      });
+      a.p.catch((e) => { a.failed = true; console.warn('3D-модель «' + id + '» не загрузилась, остаётся процедурная:', e && e.message ? e.message : e); });
+    }
+    return a.p;
+  }
+  /* своя копия модели (геометрия и текстуры общие) с частями для анимации под теми же именами, что у процедурной */
+  function assetInstance(id) {
+    return loadTemplate(id).then((t) => {
+      const a = ASSETS[id], root = new THREE.Group(), inst = t.clone(true);
+      root.name = 'asset-' + id; root.add(inst);
+      const parts = {};
+      inst.traverse((o) => {
+        const k = a.parts && a.parts[o.name];
+        if (!k) return;
+        if (k.endsWith('[]')) { const kk = k.slice(0, -2); (parts[kk] = parts[kk] || []).push(o); } else parts[k] = o;
+      });
+      if (a.setup) a.setup(root, parts);
+      return { root, parts, kind: id, asset: a };
+    });
+  }
+
   function bandFill(g, color, x, y, w, h) {
     if (color === 'rainbow') {
       const cols = ['#e53935', '#fb8c00', '#fdd835', '#43a047', '#1e88e5', '#5e35b1'];
@@ -570,8 +749,10 @@
       const big = ac.def.kind === 'jet' ? 2.4 : 1;
       this.big = big;
       const v = ac.v.clone();
-      // обломки: каждая часть самолёта летит сама
-      const kids = model.root.children.slice();
+      // обломки: каждая часть самолёта летит сама (огни гаснут)
+      model.root.traverse((o) => { if (o.isSprite) o.visible = false; });
+      const holder = model.activeBody ? model.activeBody() : model.root;
+      const kids = holder.children.slice();
       for (const k of kids) {
         if (k.isSprite) { k.visible = false; continue; }
         k.visible = true;
@@ -651,21 +832,81 @@
     }
   }
 
+  const LIGHT_KEYS = ['navL', 'navR', 'navT', 'beacon', 'beacon2', 'strobeL', 'strobeR', 'strobeT', 'land', 'land2'];
+  /* огни переносим на общий корень: их позиции заданы в осях самолёта и нужны любой модели (процедурной и загруженной) */
+  function liftLights(parts, from, to) {
+    for (const k of LIGHT_KEYS) { const s = parts[k]; if (s && s.parent === from) { from.remove(s); to.add(s); } }
+  }
+  /* анимация подвижных частей одной модели. c: { fl — закрылки 0…1, fd — угол закрылков, ang — угол винта, rpm } */
+  function animParts(P, ac, c, dt) {
+    const s = ac.surf;
+    const R = (o, ax, v) => { if (o) o.rotation[ax] = v; };
+    R(P.aR, 'x', s.a * 0.35); R(P.aL, 'x', -s.a * 0.35);
+    R(P.elev, 'x', -s.e * 0.4); R(P.elR, 'x', -s.e * 0.35); R(P.elL, 'x', -s.e * 0.35);
+    R(P.rud, 'y', -s.r * 0.4); R(P.rud2, 'y', -s.r * 0.4);
+    R(P.fR, 'x', c.fd); R(P.fL, 'x', c.fd); R(P.fR2, 'x', c.fd); R(P.fL2, 'x', c.fd);
+    R(P.spR, 'x', -ac.spoilerPos * 0.8); R(P.spL, 'x', -ac.spoilerPos * 0.8);
+    /* движители: выдвижение закрылков и предкрылков, створки, «усы» Ту-144 */
+    if (P.movers) for (const m of P.movers) {
+      let k = m.by === 'gear' ? (ac.def.gearFixed ? 1 : ac.gearPos) : m.by === 'spoiler' ? ac.spoilerPos : m.by === 'flapsAny' ? Math.min(1, c.fl * 4) : c.fl;
+      if (m.k0 !== undefined) k = clamp((k - m.k0) / (m.k1 - m.k0), 0, 1);   // своя часть хода (створки — в начале уборки)
+      if (m.d) m.o.position.copy(m.base).addScaledVector(m.d, k);
+      if (m.rx !== undefined) m.o.rotation.x = m.rx * k;
+      if (m.rx1 !== undefined) m.o.rotation.x = m.rx0 + (m.rx1 - m.rx0) * k;
+      if (m.ry1 !== undefined) m.o.rotation.y = m.ry0 + (m.ry1 - m.ry0) * k;
+      if (m.rz1 !== undefined) m.o.rotation.z = m.rz0 + (m.rz1 - m.rz0) * k;
+      if (m.hide) m.o.visible = k > 0.03;
+    }
+    const props = P.props || (P.prop ? [P.prop] : null);
+    if (props) {
+      for (const p of props) p.rotation.z = c.ang;
+      for (const b of P.blades || (P.blade ? [P.blade] : [])) b.visible = c.rpm < 900;
+      for (const d of P.discs || (P.disc ? [P.disc] : [])) d.material.opacity = c.rpm > 400 ? clamp(c.rpm / 2600, 0.06, 0.16) : 0;
+    }
+    /* вентиляторов на модели может быть больше, чем двигателей в физике (3, 4 и 6 моторов): крутим все */
+    if (P.fans) { const ne = ac.engines.length; P.fans.forEach((f, i) => { const e = ac.engines[i % ne]; if (f && e) f.rotation.z += e.n1 / 100 * 60 * dt; }); }
+    if (P.gearL && P.gearR && P.gearN && !ac.def.gearFixed) {
+      const g = ac.gearPos;
+      // основные стойки убираются внутрь к фюзеляжу, носовая — вперёд
+      P.gearL.rotation.z = (1 - g) * 1.5; P.gearR.rotation.z = (1 - g) * -1.5; P.gearN.rotation.x = (1 - g) * 1.6;
+      P.gearL.visible = P.gearR.visible = P.gearN.visible = g > 0.03;
+      if (P.gearX) for (const o of P.gearX) o.visible = g > 0.03;
+    }
+    /* то, что стоит только на стоянке (хвостовая опора Ил-62) */
+    if (P.parkOnly) { const on = ac.onGround && (ac.gs || 0) < 0.5; for (const o of P.parkOnly) o.visible = on; }
+  }
+
   class PlaneModel {
     constructor(scene, ac, skin) {
       this.ac = ac;
       this.scene = scene;
       this.fx = new CrashFX(scene);
-      const B = PLANE_BUILDERS[ac.def.id] || (ac.def.kind === 'jet' ? buildA320 : buildC172);
-      const b = B({ skin });
-      if (!b.parts) b.parts = {};
-      this.root = b.root; this.parts = b.parts; this.kind = b.kind;
+      this.skin = skin || 'classic';
+      const b = window.buildPlane(ac.def.id, this.skin);
+      this.root = new THREE.Group(); this.root.name = 'plane-' + ac.def.id;
+      this.body = b.root; this.root.add(this.body);
+      this.parts = b.parts; this.kind = b.kind;
+      liftLights(this.parts, this.body, this.root);
+      this.glb = null;
+      this.envMats = [];
+      applyEnv(this.root, this.envMats);
       scene.add(this.root);
       this.shadow = shadowBlob();
       scene.add(this.shadow);
       this.propAng = 0;
       this.t = 0;
+      // настоящая модель из открытых источников, если есть для этого самолёта и раскраски
+      if (hasAsset(ac.def.id, this.skin)) {
+        assetInstance(ac.def.id).then((g) => {
+          if (this.disposed || this.crashed) return;
+          this.glb = g; applyEnv(g.root, this.envMats); this.root.add(g.root);
+          if (this.root.userData.postShadow) g.root.traverse((o) => { if (o.isMesh) { o.castShadow = true; o.receiveShadow = true; } });
+        }).catch(() => { /* остаётся процедурная */ });
+      }
     }
+
+    /* часть, которая сейчас на экране: загруженная модель или процедурная */
+    activeBody() { return this.glb && this.glb.root.visible ? this.glb.root : this.body; }
 
     update(dt, cockpitView) {
       const ac = this.ac, P = this.parts;
@@ -674,31 +915,13 @@
       if (this.crashed) { this.shadow.visible = false; return; }
       this.root.position.copy(ac.p);
       this.root.quaternion.copy(ac.q);
-      const s = ac.surf;
       const fl = ac.flaps / (ac.def.flaps.deg.length - 1);
-      const R = (o, ax, v) => { if (o) o.rotation[ax] = v; };
       const prop = ac.def.kind === 'prop';
-      R(P.aR, 'x', s.a * 0.35); R(P.aL, 'x', -s.a * 0.35);
-      R(P.elev, 'x', -s.e * 0.4); R(P.elR, 'x', -s.e * 0.35); R(P.elL, 'x', -s.e * 0.35);
-      R(P.rud, 'y', -s.r * 0.4); R(P.rud2, 'y', -s.r * 0.4);
-      const fd = prop ? ac.flaps * (ac.def.flaps.deg[1] || 10) * DEG : fl * 0.7;
-      R(P.fR, 'x', fd); R(P.fL, 'x', fd); R(P.fR2, 'x', fd); R(P.fL2, 'x', fd);
-      if (this.kind === 'a320' && P.fR && P.fL) { P.fR.position.y = -0.95 - fl * 0.25; P.fL.position.y = P.fR.position.y; }
-      R(P.spR, 'x', -ac.spoilerPos * 0.8); R(P.spL, 'x', -ac.spoilerPos * 0.8);
-      if (P.prop) {
-        const rpm = ac.engines[0].rpm;
-        this.propAng += rpm / 60 * Math.PI * 2 * dt;
-        P.prop.rotation.z = this.propAng;
-        if (P.blade) P.blade.visible = rpm < 900;
-        if (P.disc) P.disc.material.opacity = rpm > 400 ? clamp(rpm / 2600, 0.06, 0.16) : 0;
-      }
-      /* вентиляторов на модели может быть больше, чем двигателей в физике (3 и 4 мотора): крутим все */
-      if (P.fans) { const ne = ac.engines.length; P.fans.forEach((f, i) => { const e = ac.engines[i % ne]; if (f && e) f.rotation.z += e.n1 / 100 * 60 * dt; }); }
-      if (P.gearL && P.gearR && P.gearN && !ac.def.gearFixed) {
-        const g = ac.gearPos;
-        P.gearL.rotation.z = (1 - g) * -1.5; P.gearR.rotation.z = (1 - g) * 1.5; P.gearN.rotation.x = (1 - g) * -1.6;
-        P.gearL.visible = P.gearR.visible = P.gearN.visible = g > 0.03;
-      }
+      const rpm = ac.engines[0] ? ac.engines[0].rpm || 0 : 0;
+      if (prop) this.propAng += rpm / 60 * Math.PI * 2 * dt;
+      const c = { fl, fd: prop ? ac.flaps * (ac.def.flaps.deg[1] || 10) * DEG : fl * 0.7, ang: this.propAng, rpm };
+      animParts(P, ac, c, dt);
+      if (this.glb) animParts(this.glb.parts, ac, c, dt);
       if (P.tick) P.tick(ac, dt, this);
       if (P.flames) {
         P.flames.forEach((f, i) => {
@@ -721,8 +944,26 @@
       vis(P.beacon, bcnOn); vis(P.beacon2, bcnOn);
       vis(P.strobeL, strOn); vis(P.strobeR, strOn); vis(P.strobeT, strOn);
       vis(P.land, landOn); vis(P.land2, landOn);
-      // вид из кабины: прячем фюзеляж; у больших самолётов (размах больше 20 м) — всю модель
+      vis(P.taxi, sys.taxi && pw && ac.gearPos > 0.9);
+      // отражения неба: если у сцены есть своё окружение (js/post.js) — берём его, иначе своё простое небо,
+      // и оно тускнеет вместе с солнцем (ночью металл не блестит)
+      const own = !this.scene.environment;
+      if (own !== this.envOwn) {
+        this.envOwn = own;
+        for (const m of this.envMats) { m.envMap = own ? skyEnv() : null; m.needsUpdate = true; }
+        this.envK = -1;
+      }
+      if (!this.sun) this.sun = this.scene.getObjectByProperty('isDirectionalLight', true) || false;
+      if (own && this.sun) {
+        const k = clamp(this.sun.intensity, 0.12, 1);
+        if (Math.abs(k - this.envK) > 0.03) { this.envK = k; for (const m of this.envMats) m.envMapIntensity = m.userData.envBase * k; }
+      } else if (!own && this.envK !== 1) { this.envK = 1; for (const m of this.envMats) m.envMapIntensity = 1; }
+      // вид из кабины: прячем фюзеляж; у больших самолётов (размах больше 20 м) — всю модель.
+      // Загруженная модель — цельная, поэтому из кабины всегда видна процедурная
       const span = ac.def.b || 11;
+      const useGlb = !!this.glb && !cockpitView;
+      this.body.visible = !useGlb;
+      if (this.glb) this.glb.root.visible = useGlb;
       if (P.eyeHide) for (const m of P.eyeHide) m.visible = !cockpitView;
       this.root.visible = !(cockpitView && span > 20);
       // тень — по размаху крыла
@@ -735,23 +976,39 @@
     }
 
     explode(water) { this.fx.explode(this, this.ac, water); }
-    dispose(scene) { this.fx.dispose(); scene.remove(this.root); scene.remove(this.shadow); }
+    dispose(scene) {
+      this.disposed = true;
+      const debris = this.fx.debris.map((d) => d.o);
+      this.fx.dispose(); scene.remove(this.root); scene.remove(this.shadow);
+      // текстуры раскраски большие (до 4096×1024): отдаём память видеокарты сразу
+      try { disposeTree(this.root); for (const o of debris) disposeTree(o); this.shadow.geometry.dispose(); this.shadow.material.map.dispose(); this.shadow.material.dispose(); } catch (e) { /* уже освобождено */ }
+    }
   }
 
-  /* реестр конструкторов моделей: id самолёта → функция({ skin }) → { root, parts, kind }.
-     Новые самолёты добавляет js/fleet.js. */
+  /* реестр конструкторов моделей: id самолёта → функция({ skin, q }) → { root, parts, kind }.
+     Новые самолёты и детальные модели добавляет js/fleet.js. */
   const PLANE_BUILDERS = { c172: buildC172, a320: buildA320, shmel: buildShmel, strizh: buildStrizh, kometa: buildKometa };
   window.PLANE_BUILDERS = PLANE_BUILDERS;
-  window.buildPlane = (id, skinId) => {
+  /* opts.q — качество (low | medium | high); по умолчанию из настроек игрока */
+  window.buildPlane = (id, skinId, opts) => {
     const def = typeof AIRCRAFT !== 'undefined' ? AIRCRAFT[id] : null;
     const B = PLANE_BUILDERS[id] || (def && def.kind === 'jet' ? buildA320 : buildC172);
-    const b = B({ skin: skinId });
+    const o = Object.assign({}, opts || {}, { skin: skinId });
+    o.q = quality(o);
+    let b;
+    try { b = B(o); } catch (e) {
+      // детальная модель не построилась — показываем простую, игра не должна падать
+      console.error('Модель самолёта ' + id + ' не построилась, показываю простую', e);
+      b = (def && def.kind === 'jet' ? buildA320 : buildC172)({ skin: skinId });
+    }
     if (!b.parts) b.parts = {};
     return b;
   };
   window.ModelKit = {
     M, WHITE, GLASS, DARK, GREY, RUBBER, lathe, wingGeo, mirror, lightSprite, wheel, bandFill, rngFrom, paintPattern, glowMap,
     liveryTexture, wingTexture, liveryMat, wingMat, skinOf, solid, splitLathe, navLights, flame, gearSet, shadowBlob, LIVERIES,
+    quality, Bin, mergeGeos, skyEnv, applyEnv, disposeTree, liftLights, animParts, LIGHT_KEYS,
+    assets: { register: registerAsset, has: hasAsset, instance: assetInstance, list: ASSETS },
   };
   window.PlaneModel = PlaneModel;
   /* kind: 'c172' | 'a320' | 'jet' или id самолёта из js/fleet.js (у него своя текстура с окнами) */

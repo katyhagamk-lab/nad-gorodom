@@ -37,12 +37,19 @@
     float exposure(){ float La = max(texture2D(tAdapt, vec2(0.5)).r, 1e-4); return uExpBase * clamp(pow(uLref / La, uAutoK), 0.75, 1.3); }
   `;
 
+  /* масштаб отрисовки: сцена рисуется в левый нижний угол кадра размером uSS.xy (доля), SC() переводит экранные uv
+     в uv кадра сцены и не даёт брать пиксели за краем нарисованного (uSS.zw — последний целый texel) */
+  const SS = `
+    uniform vec4 uSS;
+    vec2 SC(vec2 uv){ return clamp(uv * uSS.xy, vec2(0.), uSS.zw); }
+  `;
+
   /* яркие части + первое уменьшение (13 выборок, «среднее Кариса» против мерцающих искр) */
-  const PREFILTER_FS = DEC + `
+  const PREFILTER_FS = DEC + SS + `
     uniform sampler2D tSrc; uniform vec2 uTexel; uniform float uThr; uniform float uKnee; uniform float uClampMax;
     varying vec2 vUv;
     vec3 tap(vec2 o, float e){
-      vec3 c = dec(texture2D(tSrc, vUv + o * uTexel).rgb) * e;
+      vec3 c = dec(texture2D(tSrc, SC(vUv + o * uTexel)).rgb) * e;
       float br = max(c.r, max(c.g, c.b));
       float soft = clamp(br - uThr + uKnee, 0., 2. * uKnee); soft = soft * soft / (4. * uKnee + 1e-5);
       float k = max(soft, br - uThr) / max(br, 1e-5);
@@ -100,19 +107,19 @@
     }`;
 
   /* яркость кадра для адаптации глаза: 32×18 клеток, в каждой 4×4 выборки, логарифм яркости */
-  const LUM_FS = DEC + `
+  const LUM_FS = DEC + SS + `
     uniform sampler2D tSrc; uniform vec2 uCell; varying vec2 vUv;
     void main(){
       float s = 0.;
       for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
         vec2 o = (vec2(float(x), float(y)) + 0.5) / 4. - 0.5;
-        s += log2(clamp(luma(dec(texture2D(tSrc, vUv + o * uCell).rgb)), 1. / 4096., 64.));
+        s += log2(clamp(luma(dec(texture2D(tSrc, SC(vUv + o * uCell)).rgb)), 1. / 4096., 64.));
       }
       gl_FragColor = vec4(s / 16., 0., 0., 1.);
     }`;
 
   /* 1×1: адаптированная яркость (r), видимость солнца (g); плавно от прошлого кадра */
-  const ADAPT_FS = `
+  const ADAPT_FS = SS + `
     uniform sampler2D tLum; uniform sampler2D tPrev; uniform sampler2D tSrc;
     uniform float uRate; uniform float uSunRate; uniform float uFirst; uniform vec2 uSun; uniform float uAspect; uniform float uSunRef; uniform float uSunR;
     void main(){
@@ -128,7 +135,7 @@
       for (int i = 0; i < 12; i++) {
         float a = float(i) * 2.39996, r = uSunR * sqrt((float(i) + 0.5) / 12.);
         vec2 uv = uSun + vec2(cos(a) / uAspect, sin(a)) * r;
-        vec3 c = texture2D(tSrc, clamp(uv, vec2(0.001), vec2(0.999))).rgb;
+        vec3 c = texture2D(tSrc, SC(clamp(uv, vec2(0.001), vec2(0.999)))).rgb;
         v += step(uSunRef, max(c.r, max(c.g, c.b)));
       }
       v /= 12.;
@@ -138,10 +145,11 @@
       gl_FragColor = vec4(La, sv, L, 1.);
     }`;
 
-  /* глубина: renderer с logarithmicDepthBuffer пишет d = log2(1 + w) / log2(far + 1), w — расстояние вдоль взгляда */
-  const DEPTH = `
-    uniform sampler2D tDepth; uniform float uLogFar; uniform float uFar; uniform vec2 uPinv;
-    float W(vec2 uv){ return exp2(texture2D(tDepth, uv).r * uLogFar) - 1.; }
+  /* глубина → w, расстояние вдоль взгляда. Обратная глубина (uRZ = n, f): d = n (f − w) / ((f − n) w);
+     прежняя логарифмическая (uRZ.x = 0): d = log2(1 + w) / log2(far + 1) */
+  const DEPTH = SS + `
+    uniform sampler2D tDepth; uniform float uLogFar; uniform float uFar; uniform vec2 uPinv; uniform vec2 uRZ;
+    float W(vec2 uv){ float d = texture2D(tDepth, SC(uv)).r; return uRZ.x > 0. ? uRZ.x * uRZ.y / (d * (uRZ.y - uRZ.x) + uRZ.x) : exp2(d * uLogFar) - 1.; }
     vec3 VP(vec2 uv, float w){ return vec3((uv * 2. - 1.) * uPinv * w, -w); }
   `;
 
@@ -223,6 +231,7 @@
     uniform float uBloom; uniform float uRays; uniform float uCA; uniform float uGrain; uniform float uVig; uniform float uTime;
     uniform vec3 uWB; uniform vec3 uShadowTint; uniform vec3 uHighTint; uniform float uContrast; uniform float uSat; uniform float uLift;
     uniform vec2 uSun; uniform float uAspect; uniform float uFlare; uniform vec3 uSunCol; uniform vec2 uRes;
+    uniform float uSharp; uniform vec2 uSrcTx;
     varying vec2 vUv;
     vec3 RRTAndODTFit(vec3 v){ vec3 a = v * (v + 0.0245786) - 0.000090537; vec3 b = v * (0.983729 * v + 0.4329510) + 0.238081; return a / b; }
     vec3 aces(vec3 c){
@@ -292,8 +301,15 @@
       vec3 col;
       if (uCA > 0.) {
         vec2 o = dc * dot(dc, dc) * uCA;
-        col = vec3(dec(texture2D(tSrc, vUv - o).rgb).r, dec(texture2D(tSrc, vUv).rgb).g, dec(texture2D(tSrc, vUv + o).rgb).b);
-      } else col = dec(texture2D(tSrc, vUv).rgb);
+        col = vec3(dec(texture2D(tSrc, SC(vUv - o)).rgb).r, dec(texture2D(tSrc, SC(vUv)).rgb).g, dec(texture2D(tSrc, SC(vUv + o)).rgb).b);
+      } else col = dec(texture2D(tSrc, SC(vUv)).rgb);
+      // кадр сцены нарисован мельче экрана — возвращаем чёткость краям (лёгкое «нерезкое маскирование» по 4 соседям)
+      if (uSharp > 0.) {
+        vec3 nb = dec(texture2D(tSrc, SC(vUv + vec2(uSrcTx.x, 0.))).rgb) + dec(texture2D(tSrc, SC(vUv - vec2(uSrcTx.x, 0.))).rgb)
+          + dec(texture2D(tSrc, SC(vUv + vec2(0., uSrcTx.y))).rgb) + dec(texture2D(tSrc, SC(vUv - vec2(0., uSrcTx.y))).rgb);
+        vec3 d = col - nb * 0.25;
+        col = max(col + clamp(d, -0.5 * col - 0.02, vec3(0.6)) * uSharp, vec3(0.));
+      }
       if (uDepthFx > 0.) col = depthFx(col, vUv);
       col *= exposure();
       col += texture2D(tBloom, vUv).rgb * uBloom;
@@ -314,6 +330,11 @@
       g += n * uGrain * (1. - 0.6 * l);
       gl_FragColor = vec4(clamp(g, 0., 1.), 1.);
     }`;
+
+  /* перенос кадра сцены на экран как есть (без «кино»: кадр нужен из-за буфера глубины float32) */
+  const COPY_FS = SS + `
+    uniform sampler2D tSrc; varying vec2 vUv;
+    void main(){ gl_FragColor = vec4(texture2D(tSrc, SC(vUv)).rgb, 1.); }`;
 
   /* FXAA (упрощённый вариант 3.11), когда нет MSAA */
   const FXAA_FS = `
@@ -423,6 +444,76 @@
     return out;
   }
 
+  /* ---------- обратная глубина (reversed-Z) вместо логарифмической ----------
+     Зачем. Логарифмическая глубина three.js пишет gl_FragDepth во фрагментном шейдере. Это выключает раннюю отбраковку
+     закрытых пикселей (на Apple M — HSR): каждый пиксель каждого дома за другими домами считается целиком, кадр города
+     на Retina в 3–4 раза дороже (замер: 61 мс → 15 мс на M5, 3024×1964, Манхэттен).
+     Как. Буфер глубины float32, ближняя плоскость = 1, дальняя = 0, клип 0…1 (EXT_clip_control). Точность — миллиметры
+     на 20 км, gl_FragDepth не пишется. Матрица проекции камеры НЕ меняется (отсечение по пирамиде, project(), солнце на
+     экране — как раньше): z пересчитывается в вершинном шейдере в куске logdepthbuf_vertex, который уже стоит во всех
+     шейдерах мира, жизни, достопримечательностей и three.js сразу после gl_Position. Кусок включён только у рендерера
+     игры (logarithmicDepthBuffer: true даёт USE_LOGDEPTHBUF); у ангара и глобуса его нет — у них всё как было.
+     Функции сравнения глубины (LESS↔GREATER), значение очистки (1→0) и сдвиг полигонов (знак) переворачиваются на уровне
+     WebGL. На время карты теней (ортокамера самолёта) всё возвращается к обычной глубине.
+     Нет EXT_clip_control или WebGL2 — остаётся прежняя логарифмическая глубина. */
+  const RZ = {
+    on: false,
+    probe() {
+      if (RZ._probe !== undefined) return RZ._probe;
+      let ok = false;
+      try {
+        if (/[?&]rz=0/.test(location.search)) throw new Error('off');
+        const c = document.createElement('canvas'), gl = c.getContext('webgl2');
+        ok = !!(gl && gl.getExtension('EXT_clip_control'));
+        const lose = gl && gl.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+      } catch (e) { ok = false; }
+      return (RZ._probe = ok);
+    },
+    install(renderer) {
+      const gl = renderer.getContext();
+      const ext = renderer.capabilities.isWebGL2 && renderer.capabilities.logarithmicDepthBuffer ? gl.getExtension('EXT_clip_control') : null;
+      if (!ext) return false;
+      const C = THREE.ShaderChunk;
+      C.logdepthbuf_pars_vertex = '';
+      C.logdepthbuf_pars_fragment = '';
+      C.logdepthbuf_fragment = '';
+      // d = n (f − w) / ((f − n) w): w = n → 1, w = f → 0; n и f — из матрицы проекции (одинаково во всех шейдерах кадра)
+      C.logdepthbuf_vertex = [
+        '#ifdef USE_LOGDEPTHBUF',
+        '\tif ( projectionMatrix[ 2 ][ 3 ] == - 1.0 ) {',
+        '\t\tfloat rzA = projectionMatrix[ 2 ][ 2 ], rzB = projectionMatrix[ 3 ][ 2 ];',
+        '\t\tfloat rzN = rzB / ( rzA - 1.0 ), rzF = rzB / ( rzA + 1.0 );',
+        '\t\tgl_Position.z = rzN * ( rzF - gl_Position.w ) / ( rzF - rzN );',
+        '\t}',
+        '#endif'].join('\n');
+      const FLIP = { 513: 516, 516: 513, 515: 518, 518: 515 }; // LESS↔GREATER, LEQUAL↔GEQUAL
+      const dF = gl.depthFunc.bind(gl), cD = gl.clearDepth.bind(gl), pO = gl.polygonOffset.bind(gl);
+      const last = { f: 515, d: 1, po: [0, 0] };
+      const apply = () => { dF(RZ.on ? (FLIP[last.f] || last.f) : last.f); cD(RZ.on ? 1 - last.d : last.d); pO(RZ.on ? -last.po[0] : last.po[0], RZ.on ? -last.po[1] : last.po[1]); };
+      gl.depthFunc = (f) => { last.f = f; dF(RZ.on ? (FLIP[f] || f) : f); };
+      gl.clearDepth = (d) => { last.d = d; cD(RZ.on ? 1 - d : d); };
+      gl.polygonOffset = (a, b) => { last.po = [a, b]; pO(RZ.on ? -a : a, RZ.on ? -b : b); };
+      RZ.set = (on) => {
+        if (RZ.on === on) return;
+        RZ.on = on;
+        ext.clipControlEXT(ext.LOWER_LEFT_EXT, on ? ext.ZERO_TO_ONE_EXT : ext.NEGATIVE_ONE_TO_ONE_EXT);
+        apply();
+      };
+      // карта теней (ортокамера) — обычная глубина
+      const sm = renderer.shadowMap, smr = sm.render.bind(sm);
+      sm.render = function (a, b, c) { if (!a || !a.length || !sm.enabled) return smr(a, b, c); RZ.set(false); try { return smr(a, b, c); } finally { RZ.set(true); } };
+      RZ.set(true);
+      RZ.ok = true;
+      return true;
+    },
+    /* расстояние вдоль взгляда по значению глубины d (для шейдеров постобработки): n, f — как в вершинном шейдере (float32) */
+    nf(camera, out) {
+      const pe = camera.projectionMatrix.elements, A = Math.fround(pe[10]), B = Math.fround(pe[14]);
+      out.set(Math.fround(B / (A - 1)), Math.fround(B / (A + 1)));
+      return out;
+    },
+  };
+
   /* ---------- конвейер ---------- */
   class Post {
     constructor(renderer, game) {
@@ -471,16 +562,20 @@
       this.white = tex1([255, 255, 255, 255]);
       this.black = tex1([0, 0, 0, 255]);
       this.mats = [];
+      // масштаб отрисовки сцены (доля кадра, см. setScale) и n, f обратной глубины — общие для всех проходов
+      this.scale = 1;
+      this.ss = new THREE.Vector4(1, 1, 1, 1);
+      this.rzNF = new THREE.Vector2(0, 0);
       const M = (fs, u) => { const m = new THREE.ShaderMaterial({ vertexShader: VS, fragmentShader: fs, uniforms: u, depthTest: false, depthWrite: false }); this.mats.push(m); return m; };
-      const adaptU = () => ({ tAdapt: { value: this.white }, uExpBase: { value: 1 }, uLref: { value: 0.3 }, uAutoK: { value: 0 } });
-      const depthU = () => ({ tDepth: { value: this.white }, uLogFar: { value: 17 }, uFar: { value: 140000 }, uPinv: { value: new THREE.Vector2(1, 1) } });
+      const adaptU = () => ({ tAdapt: { value: this.white }, uExpBase: { value: 1 }, uLref: { value: 0.3 }, uAutoK: { value: 0 }, uSS: { value: this.ss } });
+      const depthU = () => ({ tDepth: { value: this.white }, uLogFar: { value: 17 }, uFar: { value: 140000 }, uPinv: { value: new THREE.Vector2(1, 1) }, uRZ: { value: this.rzNF }, uSS: { value: this.ss } });
       this.mPre = M(PREFILTER_FS, Object.assign(adaptU(), { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() }, uThr: { value: 1 }, uKnee: { value: 0.5 }, uClampMax: { value: 8 } }));
       this.mDown = M(DOWN_FS, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
       this.mUp = M(UP_FS, { tLow: { value: null }, tCur: { value: null }, uTexel: { value: new THREE.Vector2() }, uScatter: { value: 1 } });
       this.mRays = M(RAYS_FS, { tSrc: { value: null }, uSun: { value: new THREE.Vector2() }, uAspect: { value: 1 }, uDensity: { value: 0.85 }, uDecay: { value: 0.965 } });
       this.mLum = M(LUM_FS, Object.assign(adaptU(), { tSrc: { value: null }, uCell: { value: new THREE.Vector2(1 / 32, 1 / 18) } }));
       this.mAdapt = M(ADAPT_FS, {
-        tLum: { value: null }, tPrev: { value: null }, tSrc: { value: null }, uRate: { value: 0.05 }, uSunRate: { value: 0.2 }, uFirst: { value: 1 },
+        uSS: { value: this.ss }, tLum: { value: null }, tPrev: { value: null }, tSrc: { value: null }, uRate: { value: 0.05 }, uSunRate: { value: 0.2 }, uFirst: { value: 1 },
         uSun: { value: new THREE.Vector2(-1, -1) }, uAspect: { value: 1 }, uSunRef: { value: 4 }, uSunR: { value: 0.012 },
       });
       this.mComp = M(COMPOSITE_FS, Object.assign(adaptU(), depthU(), {
@@ -492,8 +587,10 @@
         uWB: { value: new THREE.Vector3(1, 1, 1) }, uShadowTint: { value: new THREE.Vector3() }, uHighTint: { value: new THREE.Vector3() },
         uContrast: { value: 1 }, uSat: { value: 1 }, uLift: { value: 0 },
         uSun: { value: new THREE.Vector2() }, uAspect: { value: 1 }, uFlare: { value: 0 }, uSunCol: { value: new THREE.Color(1, 1, 1) }, uRes: { value: new THREE.Vector2(1, 1) },
+        uSharp: { value: 0 }, uSrcTx: { value: new THREE.Vector2(1, 1) },
       }));
       this.mFxaa = M(FXAA_FS, { tSrc: { value: null }, uTexel: { value: new THREE.Vector2() } });
+      this.mCopy = M(COPY_FS, { tSrc: { value: null }, uSS: { value: this.ss } });
       this.mAO = M(SSAO_FS, Object.assign(depthU(), {
         uProj: { value: new THREE.Vector2(1, 1) }, uSrcTexel: { value: new THREE.Vector2() }, uAspect: { value: 1 },
         uSunV: { value: new THREE.Vector3(0, 1, 0) }, uShOn: { value: 0 }, uShLen: { value: 600 },
@@ -545,11 +642,49 @@
       this.busy = true;
       try {
         this.look(scene, mode);
-        if (mode === 'off') this.orig(scene, camera);
+        if (mode === 'off') { if (RZ.ok && !this.plainFailed) this.plain(scene, camera); else this.orig(scene, camera); }
         else { this.pipeline(scene, camera, mode); if (!this.checked) this.check(); }
       } catch (e) {
         this.fail(scene, camera, e);
       } finally { this.busy = false; }
+    }
+
+    /* масштаб отрисовки сцены (0.5…1 от кадра): сцена рисуется в угол цели того же размера, проходы растягивают её на
+       весь экран — без пересоздания целей и холста, менять можно хоть каждый кадр (game.js подбирает по времени кадра) */
+    setScale(s) { this.scale = clamp(s || 1, 0.5, 1); }
+
+    /* сцена в цель кадра с учётом масштаба; MSAA-цель «сводится» только в нарисованной части */
+    drawScene(scene, camera, w, h) {
+      const r = this.r, t = this.tScene, s = this.scale;
+      const sw = Math.max(1, Math.round(w * s)), sh = Math.max(1, Math.round(h * s));
+      this.sw = sw; this.sh = sh;
+      this.ss.set(sw / w, sh / h, (sw - 0.5) / w, (sh - 0.5) / h);
+      t.viewport.set(0, 0, sw, sh);
+      r.setRenderTarget(t);
+      if (!this.fbOk && !this.checkTarget()) { t.viewport.set(0, 0, w, h); r.setRenderTarget(null); this.orig(scene, camera); return false; }
+      // ширина цели на время кадра = нарисованной части: three.js сводит MSAA (blitFramebuffer) по width × height цели
+      t.width = sw; t.height = sh;
+      try { this.orig(scene, camera); } finally { t.width = w; t.height = h; }
+      if (RZ.ok) RZ.nf(camera, this.rzNF); else this.rzNF.set(0, 0);
+      return true;
+    }
+
+    /* без «кино», но с обратной глубиной: кадр сцены (float-глубина) и простой перенос на экран */
+    plain(scene, camera) {
+      const r = this.r;
+      try {
+        r.getDrawingBufferSize(this.v2);
+        const w = this.v2.x | 0, h = this.v2.y | 0;
+        this.ensure(w, h, 'off');
+        if (!this.drawScene(scene, camera, w, h)) return;
+        const ac = r.autoClear; r.autoClear = false;
+        try { this.mCopy.uniforms.tSrc.value = this.tScene.texture; this.pass(this.mCopy, null); }
+        finally { r.autoClear = ac; r.setRenderTarget(null); }
+      } catch (e) {
+        this.plainFailed = true;
+        try { r.setRenderTarget(null); this.orig(scene, camera); } catch (e2) { /* ничего */ }
+        if (window.console) console.warn('Кадр без постобработки — напрямую:', e && e.message ? e.message : e);
+      }
     }
 
     fail(scene, camera, e) {
@@ -583,9 +718,10 @@
 
     /* MSAA по режиму: high — 4 выборки, а на плотном экране (пикселей вдвое больше, лесенки и так мелкие) — 2; medium — 2.
        Явная MSAA-цель дороже встроенного сглаживания холста (на Apple — заметно), поэтому лишних выборок не берём. */
-    samplesFor(mode, dpr) {
+    samplesFor(mode, dpr, px) {
       if (!this.hdr || this.samples < 2) return 0;
-      const want = mode === 'high' && dpr < 1.5 ? 4 : 2;
+      // огромный холст при dpr 1 (внешний 4K/5K-монитор) — как плотный экран: пикселей и так много
+      const want = mode !== 'medium' && dpr < 1.5 && !(px > 3.2e6) ? 4 : 2;
       const fmt = this.compact ? 'R11F_G11F_B10F' : 'RGBA16F';
       const n = Math.min(want, this.samples, this.maxSamplesOf(fmt));
       return n >= 2 ? n : 0;
@@ -605,7 +741,7 @@
       for (const t of [this.tScene, this.tLdr, this.tRays, this.tAO, this.tAO2, ...(this.tDown || []), ...(this.tUp || [])]) if (t) t.dispose();
       S.w = w; S.h = h; S.mode = mode;
       this.fbOk = false;
-      const samples = this.samplesFor(mode, dpr), msaa = samples > 1;
+      const samples = this.samplesFor(mode, dpr, w * h), msaa = samples > 1;
       this.state.msaa = samples; this.state.compact = !!(this.hdr && this.compact);
       // кадр сцены: та же гамма, что пишет мир (см. шапку); isXRRenderTarget — чтобы встроенные материалы кодировали sRGB
       this.tScene = this.rt(w, h, { depthBuffer: true, samples });
@@ -616,12 +752,14 @@
       this.tScene.texture.encoding = THREE.sRGBEncoding;
       this.tScene.isXRRenderTarget = true;
       // глубина текстурой: 24 бита (без неё цель получает 16 — мало для логарифмической глубины на 140 км) и для теней/уголков/дымки
-      this.tScene.depthTexture = new THREE.DepthTexture(w, h);
+      // при обратной глубине — float32 (DEPTH_COMPONENT32F), иначе 24 бита
+      this.tScene.depthTexture = new THREE.DepthTexture(w, h, RZ.ok ? THREE.FloatType : undefined);
+      if (mode === 'off') { this.depthFx = false; this.state.depthFx = false; this.tLdr = null; this.tDown = []; this.tUp = []; this.tRays = null; this.tAO = null; this.tAO2 = null; return; }
       this.depthFx = mode === 'high' && this.hdr;
       this.state.depthFx = this.depthFx;
       this.tLdr = msaa ? null : this.rt(w, h, { type: THREE.UnsignedByteType });
       // свечение считается в долях экрана в «точках» CSS: на плотном экране начинаем с вдвое меньшего уровня — вид тот же, работы вчетверо меньше
-      const dense = dpr >= 1.5 ? 2 : 1;
+      const dense = dpr >= 1.5 || w * h > 3.2e6 ? 2 : 1;
       const base = (mode === 'high' ? 2 : 4) * dense, levels = mode === 'high' ? 5 : 4;
       this.tDown = []; this.tUp = [];
       let bw = Math.max(2, Math.round(w / base)), bh = Math.max(2, Math.round(h / base));
@@ -712,9 +850,24 @@
         model.root.traverse((o) => { if (o.isMesh) { const m = o.material, tr = m && !Array.isArray(m) && m.transparent && m.opacity < 0.7; o.castShadow = !tr; o.receiveShadow = !tr; } });
         model.root.userData.postShadow = true;
       }
-      sun.castShadow = want;
+      // castShadow не переключаем (только саму карту теней): смена числа «теневых» источников меняет ключ программы у ВСЕХ
+      // материалов сцены, и three.js пересобирает их шейдеры посреди полёта — рывок на сотни миллисекунд (ниже 420 м, ночью)
+      sun.castShadow = true;
       this.catcher.visible = want;
-      if (!want) return;
+      if (!want) {
+        // тени не нужно (высоко, ночь): карта теней один раз «смотрит» далеко под землю — самолёт вне её, значит освещён
+        if (this.shadowLive !== false) {
+          this.shadowLive = false;
+          const x = ac ? ac.p.x : 0, z = ac ? ac.p.z : 0;
+          sun.target.position.set(x, -1e5, z); sun.target.updateMatrixWorld();
+          sun.position.set(x, -1e5 + 50, z);
+          r.shadowMap.needsUpdate = true;
+        }
+        r.shadowMap.autoUpdate = false;
+        return;
+      }
+      this.shadowLive = true;
+      r.shadowMap.autoUpdate = true;
       const span = Math.max(8, (ac.def && ac.def.b) || 11);
       const R = span * 0.62 + 2;
       const mapSize = this.state.mode === 'high' ? 2048 : 1024;
@@ -789,11 +942,10 @@
       const sunCol = U.uSunCol.value;
       const sunPeak = Math.max(sunCol.r, sunCol.g, sunCol.b) * 18 * (1 - 0.85 * U.uNight.value);
 
-      // 1. сцена в HDR-цель
+      // 1. сцена в HDR-цель (с масштабом отрисовки)
       const autoClear = r.autoClear, autoReset = r.info.autoReset;
-      r.setRenderTarget(this.tScene);
-      if (!this.fbOk && !this.checkTarget()) { r.setRenderTarget(null); this.orig(scene, camera); return; }
-      this.orig(scene, camera);
+      if (!this.drawScene(scene, camera, w, h)) return;
+      const sw = this.sw, sh = this.sh, s = this.scale;
       r.autoClear = false;
       r.info.autoReset = false; // в счётчиках кадра — сцена плюс проходы
       try {
@@ -822,7 +974,7 @@
         if (this.depthFx) {
           const A = this.mAO.uniforms;
           setDepth(A);
-          A.uProj.value.set(pe[0], pe[5]); A.uSrcTexel.value.set(1 / w, 1 / h); A.uAspect.value = aspect;
+          A.uProj.value.set(pe[0], pe[5]); A.uSrcTexel.value.set(1 / sw, 1 / sh); A.uAspect.value = aspect;
           A.uSunV.value.copy(sd).transformDirection(camera.matrixWorldInverse);
           A.uShOn.value = shOn;
           const tanE = Math.max(sd.y, 0.02) / Math.sqrt(Math.max(1e-4, 1 - sd.y * sd.y));
@@ -838,7 +990,7 @@
         const D = this.tDown, Up = this.tUp;
         const pre = this.mPre.uniforms;
         setAdapt(this.mPre);
-        pre.tSrc.value = src; pre.uTexel.value.set(1 / w, 1 / h);
+        pre.tSrc.value = src; pre.uTexel.value.set(1 / sw, 1 / sh);
         pre.uThr.value = P.thr; pre.uKnee.value = P.knee;
         this.pass(this.mPre, D[0]);
         const dn = this.mDown.uniforms;
@@ -882,6 +1034,8 @@
         C.uFlare.value = high && this.hdr ? P.flare * sunOn : 0;
         C.uSunCol.value.copy(sunCol);
         C.uRes.value.set(w, h);
+        C.uSharp.value = s < 0.97 ? Math.min(0.55, (1 - s) * 1.6) : 0;
+        C.uSrcTx.value.set(1 / sw, 1 / sh);
         C.uDepthFx.value = this.depthFx ? 1 : 0;
         if (this.depthFx) {
           setDepth(C);
@@ -923,5 +1077,9 @@
   window.Post = {
     create(renderer, game) { try { return new Post(renderer, game); } catch (e) { return null; } },
     presets: PRESETS,
+    /* обратная глубина: rzSupported() — до создания рендерера (решает, нужно ли сглаживание холста), installRZ(renderer) — сразу после */
+    rzSupported: () => RZ.probe(),
+    installRZ: (renderer) => { try { return RZ.install(renderer); } catch (e) { console.warn('Обратная глубина не включилась', e); return false; } },
+    rz: RZ,
   };
 })();

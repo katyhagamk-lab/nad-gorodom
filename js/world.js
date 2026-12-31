@@ -9,7 +9,65 @@
   });
   const loadImage = (src) => new Promise((res, rej) => { const i = new Image(); i.onload = () => res(i); i.onerror = rej; i.src = src; });
   const frame = () => new Promise((r) => requestAnimationFrame(() => r()));
+
+  /* Файлы города (14–28 МБ) читаются в фоновом потоке (Worker): разбор, раскодирование base64 кварталов в двоичные массивы
+     и снимков земли в готовые картинки (ImageBitmap) идут не в главном потоке — игра и глобус перелёта не замирают на
+     1–2 с. Работает по http(s) (GitHub Pages, локальный сервер). С диска (file://) браузер не даёт потоку читать файлы —
+     тогда, как раньше, обычный <script>. Любая ошибка потока — тоже обычный <script>. */
+  const DATA_WORKER = `
+    const B64 = (s) => { const bin = atob(s), u = new Uint8Array(bin.length); for (let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return u.buffer; };
+    const img = async (u, tr) => { const b = await (await fetch(u)).blob(); const bm = await createImageBitmap(b); tr.push(bm); return bm; };
+    self.onmessage = async (e) => {
+      const { id, url, kind } = e.data;
+      try {
+        const r = await fetch(url); if (!r.ok) throw new Error('HTTP ' + r.status);
+        const t = await r.text();
+        const i = t.indexOf('"]='), j = t.lastIndexOf('}');
+        if (i < 0 || j < i) throw new Error('формат');
+        const d = JSON.parse(t.slice(i + 3, j + 1)), tr = [];
+        if (kind === 'data' && d.chunks) for (const ch of d.chunks) for (const k of ['meta', 'rings', 'pts', 'ext']) if (typeof ch[k] === 'string') { ch[k] = B64(ch[k]); tr.push(ch[k]); }
+        if (kind === 'tex' && typeof createImageBitmap === 'function') {
+          for (const k of ['wide', 'wideMask', 'core', 'coreMask']) if (typeof d[k] === 'string') d[k] = await img(d[k], tr);
+          for (const p of d.patches || []) { if (typeof p.img === 'string') p.img = await img(p.img, tr); if (typeof p.mask === 'string') p.mask = await img(p.mask, tr); }
+        }
+        self.postMessage({ id, d }, tr);
+      } catch (err) { self.postMessage({ id, err: String(err && err.message || err) }); }
+    };`;
+  let dataWorker = null, dataWorkerFail = false, dataSeq = 0, dataIdle = 0;
+  const dataWait = new Map();
+  function workerLoad(src, kind) {
+    if (dataWorkerFail || !/^https?:$/.test(location.protocol) || typeof Worker === 'undefined' || /[?&]worker=0/.test(location.search)) return null;
+    try {
+      if (!dataWorker) {
+        dataWorker = new Worker(URL.createObjectURL(new Blob([DATA_WORKER], { type: 'text/javascript' })));
+        dataWorker.onmessage = (e) => {
+          const w = dataWait.get(e.data.id); if (w) { dataWait.delete(e.data.id); e.data.err ? w.rej(new Error(e.data.err)) : w.res(e.data.d); }
+          // всё загружено — поток закрываем, его память (сотни МБ разобранного текста) освобождается сразу
+          clearTimeout(dataIdle);
+          if (!dataWait.size) dataIdle = setTimeout(() => { if (!dataWait.size && dataWorker) { dataWorker.terminate(); dataWorker = null; } }, 2000);
+        };
+        dataWorker.onerror = () => { dataWorkerFail = true; for (const w of dataWait.values()) w.rej(new Error('worker')); dataWait.clear(); };
+      }
+    } catch (e) { dataWorkerFail = true; return null; }
+    const id = ++dataSeq;
+    clearTimeout(dataIdle);
+    return new Promise((res, rej) => {
+      dataWait.set(id, { res, rej });
+      dataWorker.postMessage({ id, url: new URL(src, location.href).href, kind });
+    });
+  }
+  /* window[G][id] из файла src: сначала фоновым потоком, при неудаче — <script> */
+  async function loadCityFile(src, G, id, kind) {
+    const p = workerLoad(src, kind);
+    if (p) {
+      try { const d = await p; window[G] = window[G] || {}; window[G][id] = d; return; }
+      catch (e) { console.warn('Фоновая загрузка не удалась, читаю обычным способом:', src, e.message); }
+    }
+    await loadScript(src);
+  }
+
   function b64(str, Type) {
+    if (typeof str !== 'string') return new Type(str); // уже раскодировано фоновым потоком (ArrayBuffer)
     const bin = atob(str);
     const buf = new ArrayBuffer(bin.length);
     const u8 = new Uint8Array(buf);
@@ -160,9 +218,10 @@
      15 мансарда со слуховыми окнами. 5–8 — знаковые сооружения (js/landmarks.js).
      Яркость ночных окон, витрин и вывесок задаётся множителями WIN_GLOW, SHOP_GLOW, SIGN_GLOW (могут быть > 1 — для свечения). */
   const BLD_VS = LOGV + `
-    attribute vec3 aCol; attribute vec3 aUV; attribute vec2 aF;
-    varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF;
-    void main(){ vec4 w = modelMatrix * vec4(position,1.); vW = w.xyz; vN = normal; vCol = aCol; vUV = aUV; vF = vec2(aF.x * 0.1, aF.y);
+    attribute vec4 aCol; attribute vec3 aUV; attribute vec2 aF;
+    varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF; varying float vTop;
+    void main(){ vec4 w = modelMatrix * vec4(position,1.); vW = w.xyz; vN = normal; vCol = aCol.rgb; vUV = aUV; vF = vec2(aF.x * 0.1, aF.y);
+      vTop = aCol.a * 255.;   // метры до верха стены (у верхних вершин 0, у нижних — высота стены; 255 — неизвестно)
       gl_Position = projectionMatrix * viewMatrix * w;
       #include <logdepthbuf_vertex>
     }`;
@@ -170,7 +229,36 @@
     #define WIN_GLOW 1.35
     #define SHOP_GLOW 1.9
     #define SIGN_GLOW 2.4
-    varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF;
+    varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF; varying float vTop;
+    float boxc(float x, float a, float b, float fw){ return clamp((x - a) / fw + 0.5, 0., 1.) - clamp((x - b) / fw + 0.5, 0., 1.); }
+    float trainI(float x, float P, float Wd){ return floor(x / P) * Wd + min(mod(x, P), Wd); }
+    float train(float x, float P, float Wd, float fw){ return (trainI(x + fw * 0.5, P, Wd) - trainI(x - fw * 0.5, P, Wd)) / fw; }
+    #ifdef FACADE
+    /* Материал стены вблизи (ближе FACADE_D м): кирпич, бетонные панели, камень, штукатурка, профлист, плитка.
+       Из данных (aF.y, биты 2–4: 1 кирпич, 2 бетон, 3 стекло, 4 камень, 5 штукатурка, 6 металл, 7 дерево), иначе по стилю,
+       цвету и городу (CITY: 0 Нью-Йорк, 1 Москва, 2 Петербург, 3 Париж, 4 Лондон, 5 Токио, 6 Дубай, 7 Стамбул, 8 Рим, 9 Сидней).
+       Вдали множитель материала в среднем 1 — дальний вид не меняется. */
+    float wallMat(float style, float mc, vec3 c, float seed){
+      if (mc > 0.5 && mc < 7.5 && abs(mc - 3.) > 0.5) return mc > 6.5 ? 5. : mc;
+      if ((style > 3.5 && style < 4.5) || (style > 12.5 && style < 13.5)) return 1.;
+      if (style > 8.5 && style < 9.5) return 4.;
+      if (style > 9.5 && style < 11.5) return 2.;
+      if (style > 11.5 && style < 12.5) return 5.;
+      if (style > 13.5 && style < 14.5) return 6.;
+      bool red = c.r > c.g * 1.12 && c.r > c.b * 1.3 && c.r < 0.8;
+      #if CITY == 0
+      return red || c.r < 0.62 ? 1. : 4.;
+      #elif CITY == 3
+      return red ? 1. : 4.;
+      #elif CITY == 4 || CITY == 9
+      return red || c.r < 0.6 ? 1. : 5.;
+      #elif CITY == 5
+      return seed < 0.5 ? 7. : 2.;
+      #else
+      return red ? 1. : 5.;
+      #endif
+    }
+    #endif
     // отражение в стекле: небо, дымка у горизонта и силуэты соседних домов
     vec3 envRefl(vec3 R, float seed){
       float up = R.y;
@@ -255,20 +343,25 @@
         vec2 id = floor(cell), fc = fract(cell);
         float hx = wx * 0.5;
         float rw = hash12(id + seed * 137.);
-        float win = step(0.5 - hx, fc.x) * step(fc.x, 0.5 + hx) * step(wy0, fc.y) * step(fc.y, wy1);
+        // окна со сглаженными краями (без ряби на средних расстояниях)
+        float win = train(cell.x - 0.5 + hx, 1., wx, fw.x) * train(cell.y - wy0, 1., wy1 - wy0, fw.y);
         vec3 wallC = base;
         float frame = 0.;
         vec3 frameC = vec3(0.85);
+        float fk = 0., shadeW = 1.;
+        #ifdef FACADE
+        fk = clamp((FACADE_D - dist) / (FACADE_D * 0.35), 0., 1.) * aa;
+        #endif
         if (style > 2.5 && style < 3.5) {
           // стеклянный фасад: импосты и перекрытия
-          win = (1. - step(0.93, fc.x)) * (1. - step(0.86, fc.y));
+          win = train(cell.x, 1., 0.93, fw.x) * train(cell.y, 1., 0.86, fw.y);
         } else if (style > 10.5 && style < 11.5) {
-          win = step(wy0, fc.y) * step(fc.y, wy1) * (1. - step(0.95, fc.x));
+          win = train(cell.y - wy0, 1., wy1 - wy0, fw.y) * train(cell.x, 1., 0.95, fw.x);
         } else if (style > 8.5 && style < 9.5) {
           // Осман: кованые балконы на 2-м и 5-м этажах, руст камня
           float bal = (abs(id.y - 1.) < 0.5 || abs(id.y - 4.) < 0.5) ? 1. : 0.;
-          wallC *= mix(1., 0.93 + 0.07 * step(0.09, fract(y / 0.62)), aa);
-          frame = bal * step(0.04, fc.y) * step(fc.y, 0.16); frameC = vec3(0.03);
+          wallC *= mix(1., 0.93 + 0.07 * step(0.09, fract(y / 0.62)), aa * (1. - fk));
+          frame = bal * step(0.04, fc.y) * step(fc.y, 0.16) * (1. - fk); frameC = vec3(0.03);
         } else if (style > 9.5 && style < 10.5) {
           // панель: швы и застеклённые лоджии
           float seam = max(1. - step(0.025, fc.x), 1. - step(0.04, fc.y));
@@ -287,14 +380,131 @@
           float fr = step(0.5 - hx - 0.05, fc.x) * step(fc.x, 0.5 + hx + 0.05) * step(wy0 - 0.04, fc.y) * step(fc.y, wy1 + 0.03);
           frame = fr * (1. - win) + win * (1. - step(0.06, abs(fc.y - (wy0 + wy1) * 0.5))) ; frameC = vec3(0.88, 0.87, 0.84);
         } else if (style > 13.5 && style < 14.5) {
-          wallC *= mix(1., 0.9 + 0.1 * step(0.5, fract(u * 1.6)), aa);
+          wallC *= mix(1., 0.9 + 0.1 * step(0.5, fract(u * 1.6)), aa * (1. - fk));
         } else if (style > 14.5) {
           // слуховые окна в мансарде
           frame = step(0.5 - hx - 0.06, fc.x) * step(fc.x, 0.5 + hx + 0.06) * step(wy0 - 0.05, fc.y) * step(fc.y, wy1 + 0.12) * (1. - win) * step(-0.5, id.y) * step(id.y, 0.5);
           win *= step(-0.5, id.y) * step(id.y, 0.5);
           frameC = vec3(0.86, 0.84, 0.8);
         }
-        #ifdef HQ
+        // рельеф окна вблизи (FACADE): проём в толще стены, рама на плоскости стекла, комната за стеклом
+        float relief = 0., dR = 0., frm = 0., gshd = 0., roomK = 1.; vec2 gp = vec2(0.), rt = vec2(0.); vec3 frmC = vec3(0.8);
+        #ifdef FACADE
+        if (fk > 0.) {
+          vec2 mw = max(fwidth(vec2(u, y)), vec2(0.001));
+          float mat = wallMat(style, floor(fl / 4. + 0.01), vCol, seed);
+          float lx = fc.x * cw, ly = fc.y * fh;                       // метры внутри ячейки окна
+          float x0 = (0.5 - hx) * cw, x1 = (0.5 + hx) * cw, y0 = wy0 * fh, y1 = wy1 * fh;
+          bool plain = (style < 2.5 || (style > 3.5 && style < 4.5) || (style > 8.5 && style < 10.5) || (style > 11.5 && style < 13.5)) && yy >= 0.;
+          vec3 m = wallC;
+          if (mat < 1.5) {
+            // кирпич: перевязка в полкирпича, светлый шов, кирпичи разного тона
+            float row = floor(y / 0.077), off = mod(row, 2.) * 0.115;
+            float kb = clamp(1.3 - max(mw.x / 0.23, mw.y / 0.077) * 1.6, 0., 1.);
+            m *= 1. + (hash12(vec2(floor((u + off) / 0.23), row) + seed * 7.) - 0.5) * 0.28 * kb;
+            float mor = max(train(y, 0.077, 0.012, mw.y), train(u + off, 0.23, 0.012, mw.x)) * kb;
+            m = mix(m, vec3(0.34, 0.32, 0.29), mor * 0.8);
+          } else if (mat < 2.5) {
+            // бетонные панели: плиты разного тона, потёки под швами
+            float pw = style > 9.5 && style < 10.5 ? cw : 3.;
+            vec2 pid = floor(vec2(u / pw, (y - 0.04) / fh));
+            m *= 0.95 + 0.1 * hash12(pid + seed * 3.);
+            m *= 1. - 0.09 * smoothstep(0.3, 0., fract((y - 0.04) / fh)) * vnoise(vec2(u * 1.7, pid.y));
+          } else if (mat < 4.5) {
+            // камень: блоки 1.1×0.55 м, тонкие швы; у первого этажа — руст; потёки
+            float row = floor(y / 0.55), off = hash12(vec2(row, seed)) * 1.1;
+            float kb = clamp(1.3 - max(mw.x / 1.1, mw.y / 0.55) * 2., 0., 1.);
+            m *= 1. + (hash12(vec2(floor((u + off) / 1.1), row) + seed * 5.) - 0.5) * 0.06 * kb;
+            float jt = max(train(y, 0.55, 0.012, mw.y), train(u + off, 1.1, 0.012, mw.x)) * kb;
+            if (y < 4.2) jt = max(jt, train(y, 0.55, 0.07, mw.y) * 1.6);
+            m *= 1. - 0.11 * jt;
+            m *= 1. - 0.07 * smoothstep(0.55, 0.85, vnoise(vec2(u * 0.9, y * 0.08) + seed * 4.));
+          } else if (mat < 5.5) {
+            // штукатурка: пятна и разводы
+            m *= 0.95 + 0.1 * vnoise(vec2(u, y) * 0.45 + seed * 9.);
+          } else if (mat < 6.5) {
+            // профлист: рёбра через 0.25 м
+            float kr = clamp(1.3 - mw.x / 0.25 * 2., 0., 1.);
+            m *= 1. + 0.24 * kr * (train(u, 0.25, 0.08, mw.x) - 0.32);
+          } else {
+            // плитка 10 см со светлыми швами
+            float kt = clamp(1.3 - max(mw.x, mw.y) / 0.1 * 2., 0., 1.);
+            m *= 1. + (hash12(floor(vec2(u, y) / 0.1) + seed) - 0.5) * 0.08 * kt;
+            m = mix(m, vec3(0.55), max(train(u, 0.1, 0.008, mw.x), train(y, 0.1, 0.008, mw.y)) * kt * 0.6);
+          }
+          m *= mix(0.84, 1., smoothstep(0.1, 0.9, y));                 // грязь у земли
+          float sunUp = clamp(uSunDir.y, 0., 1.);
+          if (plain && mat > 3.5 && mat < 5.5) {
+            // междуэтажная тяга: светлый выступ и тень под ним (тем длиннее, чем выше солнце)
+            float pv = mod(yy, fh);
+            m = mix(m, m * 1.16 + 0.012, boxc(pv, fh - 0.3, fh, mw.y));
+            m *= 1. - 0.38 * boxc(pv, 0., 0.05 + 0.13 * sunUp, mw.y);
+          }
+          if (vTop < 1.5 && mat != 6. && glassy < 0.5) {
+            // карниз: верхний пояс, сухарики (у камня и штукатурки), полочка и тень под выносом
+            bool classic = mat > 3.5 && mat < 5.5;
+            m = mix(m, m * 1.22 + 0.025, boxc(vTop, 0., 0.3, mw.y));
+            if (classic) m = mix(m, m * 0.7, boxc(vTop, 0.32, 0.5, mw.y) * (1. - train(u, 0.3, 0.16, mw.x)));
+            else m = mix(m, m * 0.85, boxc(vTop, 0.32, 0.4, mw.y));
+            m = mix(m, m * 1.12 + 0.01, boxc(vTop, 0.5, 0.62, mw.y));
+            m *= 1. - 0.58 * boxc(vTop, 0.62, 0.62 + 0.2 + 0.45 * sunUp, mw.y);
+          }
+          // рельеф считаем только возле окна (откосы, рама, подоконник, перемычка) — на глухой стене не тратим время
+          bool nearW = lx > x0 - 0.22 && lx < x1 + 0.22 && ly > y0 - 0.5 && ly < y1 + 0.3;
+          if (plain && !nearW) { relief = fk; win *= 1. - fk; }
+          if (plain && nearW) {
+            // окно — проём в толще стены. Луч от камеры уходит в проём на глубину dR: где он упирается в откос,
+            // виден откос (освещён по своей нормали), где доходит до стекла — стекло, рама и импосты на плоскости стекла.
+            vec3 T0 = vec3(-n.z, 0., n.x);
+            float sgT = dot(dFdx(vW), T0) * dFdx(u) + dot(dFdy(vW), T0) * dFdy(u);
+            vec3 Tw = sgT < 0. ? -T0 : T0;                                // вдоль стены, туда, где растёт u
+            float kz = max(dot(V, n), 0.08);
+            rt = -vec2(dot(V, Tw), V.y) / kz;                             // сдвиг по стене на метр глубины
+            dR = mat < 1.5 ? 0.25 : mat < 2.5 ? 0.12 : mat < 4.5 ? 0.32 : 0.2;
+            gp = vec2(lx, ly) + rt * dR;
+            float inO = boxc(lx, x0, x1, mw.x) * boxc(ly, y0, y1, mw.y);
+            float inG = boxc(gp.x, x0, x1, mw.x) * boxc(gp.y, y0, y1, mw.y);
+            vec2 ov = max(vec2(x0, y0) - gp, 0.) - max(gp - vec2(x1, y1), 0.);   // > 0 — луч ушёл влево/вниз
+            vec3 rn = abs(ov.x) > abs(ov.y) ? (ov.x > 0. ? Tw : -Tw) : vec3(0., ov.y > 0. ? 1. : -1., 0.);
+            vec3 rL = uSkyCol * (0.42 + 0.3 * rn.y) + uSunCol * max(dot(rn, uSunDir), 0.) * 0.95 + uGroundCol * 0.15;
+            m = mix(m, m * 0.9 * rL / max(lightW, vec3(0.02)), inO * (1. - inG));
+            // тень от откосов на стекле: луч от стекла к солнцу выходит из проёма
+            float sz = dot(uSunDir, n);
+            vec2 sp = gp + vec2(dot(uSunDir, Tw), uSunDir.y) / max(sz, 0.08) * dR;
+            gshd = (1. - boxc(sp.x, x0, x1, 0.05) * boxc(sp.y, y0, y1, 0.05)) * step(0., sz) * (1. - uNight);
+            // рама и импосты
+            float ww = x1 - x0, hh = y1 - y0, fwd = 0.055;
+            frm = 1. - boxc(gp.x, x0 + fwd, x1 - fwd, mw.x) * boxc(gp.y, y0 + fwd, y1 - fwd, mw.y);
+            if (style > 12.5 && style < 13.5) frm = max(frm, boxc(gp.y, y0 + hh * 0.5 - 0.04, y0 + hh * 0.5 + 0.04, mw.y));   // подъёмное окно
+            else {
+              if (ww > 1.05) frm = max(frm, boxc(gp.x, x0 + ww * 0.5 - 0.03, x0 + ww * 0.5 + 0.03, mw.x));
+              if (hh > 1.3) frm = max(frm, boxc(gp.y, y0 + hh * 0.72 - 0.03, y0 + hh * 0.72 + 0.03, mw.y));
+            }
+            frm *= inO * inG;
+            frmC = (mat > 1.5 && mat < 2.5) ? vec3(0.86) : (style > 8.5 && style < 9.5) ? vec3(0.66, 0.64, 0.6) : (style > 12.5 && style < 13.5) ? vec3(0.9, 0.89, 0.86) : seed < 0.55 ? vec3(0.8, 0.79, 0.76) : vec3(0.1, 0.12, 0.11);
+            relief = fk;
+            win = mix(win, inO * inG, fk);
+            // наличник у камня и штукатурки, перемычка у кирпича, подоконник с тенью
+            if (mat < 1.5) m = mix(m, vec3(0.5, 0.47, 0.4), boxc(lx, x0 - 0.12, x1 + 0.12, mw.x) * boxc(ly, y1, y1 + 0.24, mw.y));
+            else if (mat > 3.5 && mat < 5.5) m = mix(m, m * 1.14 + 0.01, boxc(lx, x0 - 0.16, x1 + 0.16, mw.x) * boxc(ly, y0, y1 + 0.16, mw.y) * (1. - inO));
+            float sx = boxc(lx, x0 - 0.14, x1 + 0.14, mw.x);
+            m = mix(m, vec3(0.5, 0.48, 0.44), sx * boxc(ly, y0 - 0.1, y0, mw.y));
+            m *= 1. - 0.42 * sx * boxc(ly, y0 - 0.2 - 0.15 * sunUp, y0 - 0.1, mw.y);
+          }
+          // балконы: плита с тенью под ней и кованая решётка (Осман — 2-й и 5-й этажи, у части жилых домов — все этажи)
+          bool balc = (style > 8.5 && style < 9.5) ? (abs(id.y - 1.) < 0.5 || abs(id.y - 4.) < 0.5) : (style > 0.5 && style < 2.5 && seed > 0.62 && id.y > 0.5);
+          if (balc && yy >= 0.) {
+            float bx0 = style < 2.5 ? x0 - 0.3 : -0.5, bx1 = style < 2.5 ? x1 + 0.3 : cw + 0.5;
+            float inB = style < 2.5 ? boxc(lx, bx0, bx1, mw.x) : 1.;
+            m = mix(m, m * 1.1 + 0.02, inB * boxc(ly, -0.12, 0.06, mw.y));
+            m *= 1. - 0.45 * inB * boxc(ly, -0.4, -0.12, mw.y);
+            float rail = max(boxc(ly, 0.9, 0.98, mw.y), train(u, 0.13, 0.025, mw.x) * boxc(ly, 0.06, 0.9, mw.y) * 0.9);
+            m = mix(m, vec3(0.012), rail * inB);
+            win *= 1. - rail * inB * 0.8;
+          }
+          wallC = mix(wallC, m, fk);
+        }
+        #elif defined(HQ)
         if ((style > 3.5 && style < 4.5) || (style > 12.5 && style < 13.5)) {
           // кирпичная кладка вблизи
           float row = floor(y * 13.);
@@ -305,7 +515,7 @@
         if (style < 9.5 && style > 0.5 && style < 2.5) {
           // балконы у части домов
           float bl = step(0.62, seed) * step(1.5, cell.y) * step(0.02, fc.y) * step(fc.y, 0.12) * step(0.06, fc.x) * step(fc.x, 0.94);
-          wallC = mix(wallC, wallC * 0.62, bl * aa);
+          wallC = mix(wallC, wallC * 0.62, bl * aa * (1. - fk));
         }
         wallC = mix(wallC, pow(frameC, vec3(2.2)), frame * aa);
         // стекло окна
@@ -326,8 +536,36 @@
         }
         tint = pow(tint, vec3(2.2)) * 4.2;
         vec3 wcol = mix(tint * (uSkyCol * 0.55 + uSunCol * 0.12), env, fres * (glassy > 0.5 ? 0.92 : 0.7)) + uSunCol * spec;
+        #ifdef FACADE
+        float ik = relief * clamp((FACADE_D * 0.62 - dist) / (FACADE_D * 0.12), 0., 1.);   // комната видна ближе ~260 м
+        if (ik > 0. && glassy < 0.3 && win > 0.002) {
+          // комната за стеклом (interior mapping): по лучу — задняя стена с мебелью, боковые стены, пол или потолок
+          vec3 ro = vec3(gp, 0.), rd3 = vec3(mix(vec2(1e-4), rt, step(1e-4, abs(rt))), 1.);
+          vec3 tt = (mix(vec3(0., 0.02, 0.), vec3(cw, fh - 0.3, 3.6), step(0., rd3)) - ro) / rd3;
+          float t = max(min(min(tt.x, tt.y), tt.z), 0.);
+          vec3 hp = ro + rd3 * t;
+          float hr = hash12(id * 1.7 + seed * 3.), fx = hp.x / cw;
+          vec3 wr = hr < 0.3 ? vec3(0.78, 0.74, 0.66) : hr < 0.55 ? vec3(0.72, 0.73, 0.7) : hr < 0.8 ? vec3(0.8, 0.7, 0.58) : vec3(0.62, 0.68, 0.74);
+          vec3 rc = wr * 0.82;
+          if (t == tt.z) {
+            rc = wr;
+            rc = mix(rc, vec3(0.24, 0.17, 0.12), step(hp.y, 0.85) * step(0.12 + 0.3 * fract(hr * 7.), fx) * step(fx, 0.55 + 0.4 * fract(hr * 7.)));
+            rc = mix(rc, vec3(0.28, 0.3, 0.34), step(1.35, hp.y) * step(hp.y, 1.9) * step(abs(fx - 0.3 - 0.4 * fract(hr * 13.)), 0.1) * step(0.45, fract(hr * 3.)));
+          } else if (t == tt.y) rc = rd3.y < 0. ? vec3(0.4, 0.28, 0.18) : vec3(0.88, 0.87, 0.84);
+          rc = mix(pow(rc, vec3(2.2)), pow(vec3(0.7, 0.62, 0.5), vec3(2.2)), step(0.7, fract(hr * 11.)) * (1. - boxc(gp.x, (0.5 - hx * 0.55) * cw, (0.5 + hx * 0.55) * cw, 0.05)));
+          float dk = 1. - 0.55 * clamp(t / 3.6, 0., 1.);
+          roomK = dk * dot(rc, vec3(0.33)) * 2.4;
+          vec3 envW = envRefl(R, seed + id.x * 0.071);
+          // в отражении ниже линии неба — окна домов напротив
+          float ra = atan(R.z, R.x);
+          envW *= 1. - 0.35 * step(R.y, 0.18) * step(0.45, fract(ra * 38.)) * step(0.4, fract(R.y * 22. + 0.3));
+          vec3 wR = mix(rc * dk * (uSkyCol * 0.22 + uSunCol * 0.06) * (1. - 0.5 * gshd), envW, fres * 0.62) + uSunCol * spec * (1. - gshd);
+          wR = mix(wR, pow(frmC, vec3(2.2)) * lightW * (1. - 0.5 * gshd), frm);
+          wcol = mix(wcol, wR, ik);
+        }
+        #endif
         float winA = mix(winAvg, win, aa);
-        col = mix(wallC * lightW, wcol, winA);
+        col = mix(wallC * lightW, wcol * shadeW, winA);
         if (style < 2.5 && !tallG && y < 3.6) col = mix(col, wallC * lightW * 0.75, 0.5);
         // окна ночью: квартиры и офисы горят группами
         if (uNight > 0.001) {
@@ -344,6 +582,9 @@
             lit *= 1. - 0.45 * step(0.6, fract(hr * 13.)) * step(0.62, ix);              // шторы по краям
             if (hr > 0.965) lc = vec3(0.45, 0.6, 1.0) * (0.75 + 0.25 * sin(uTime * 6. + id.x * 3.));   // телевизор
           }
+          #endif
+          #ifdef FACADE
+          if (relief > 0. && glassy < 0.3) lit = mix(lit, on * win * lvl * (0.6 + 0.4 * hash12(id + 9.)) * roomK * 0.85 * (1. - frm), relief);
           #endif
           lit = mix(farLit(cell, fw, seed, avgLit, step(0.0, yy)) * farK, lit, aa);
           lc = mix(vec3(1.0, 0.74, 0.46), lc, aa);
@@ -365,6 +606,76 @@
           col = sh;
           float shopOn = step(0.22, hs);
           emis = (vec3(1.0, 0.82, 0.58) * mix(0.5, sg, saa) * shopOn * SHOP_GLOW + pow(sc, vec3(2.2)) * mix(0.15, sgn2, saa) * SIGN_GLOW) * uNight;
+          #ifdef FACADE
+          if (fk > 0.) {
+            // витрина вблизи: пилястры, цоколь, стекло с магазином внутри, дверь, вывеска с буквами, у части — маркиза
+            vec2 mw = max(fwidth(vec2(u, y)), vec2(0.001));
+            float sxm = sx * 4.6, hs2 = fract(hs * 7.31);
+            float dX = hs < 0.5 ? 0.55 : 2.95;
+            float inDoor = boxc(sxm, dX, dX + 1.1, mw.x) * boxc(y, 0., 2.45, mw.y);
+            float inBay = boxc(sxm, 0.28, 4.32, mw.x);
+            float inWin = inBay * (boxc(y, 0.45, 2.72, mw.y) + boxc(y, 2.82, 3.18, mw.y)) * (1. - inDoor);
+            float glassA = max(inWin, inDoor * boxc(sxm, dX + 0.07, dX + 1.03, mw.x) * boxc(y, 0.07, 2.38, mw.y));
+            vec3 T0 = vec3(-n.z, 0., n.x);
+            float sgT = dot(dFdx(vW), T0) * dFdx(u) + dot(dFdy(vW), T0) * dFdy(u);
+            vec3 Tw = sgT < 0. ? -T0 : T0;
+            vec2 r2 = -vec2(dot(V, Tw), V.y) / max(dot(V, n), 0.08);
+            vec3 ro = vec3(sxm, y, 0.12), rd3 = vec3(mix(vec2(1e-4), r2, step(1e-4, abs(r2))), 1.);
+            vec3 tt = (mix(vec3(0.28, 0., 0.), vec3(4.32, 3.3, 6.), step(0., rd3)) - ro) / rd3;
+            float t = max(min(min(tt.x, tt.y), tt.z), 0.);
+            vec3 hp = ro + rd3 * t;
+            vec3 rc = vec3(0.8, 0.78, 0.74);
+            float lamp = 0.;
+            if (t != tt.y) {
+              // стены магазина — стеллажи с товаром (задняя — по x, боковые — по глубине)
+              float hx2 = t == tt.z ? hp.x : hp.z + 7.;
+              float shf = floor(hp.y / 0.5), it = hash12(vec2(floor(hx2 / 0.3), shf) + sid * 3.1 + seed);
+              vec3 ic = it < 0.2 ? vec3(0.8, 0.22, 0.16) : it < 0.4 ? vec3(0.92, 0.85, 0.6) : it < 0.6 ? vec3(0.2, 0.36, 0.72) : it < 0.8 ? vec3(0.3, 0.6, 0.32) : vec3(0.15, 0.14, 0.13);
+              rc = mix(vec3(0.82, 0.8, 0.76), ic, step(fract(hp.y / 0.5), 0.74) * step(0.3, hp.y) * step(hp.y, 2.3) * step(0.12, fract(hx2 / 0.3)));
+              rc *= 1. - 0.5 * step(0.74, fract(hp.y / 0.5)) * step(0.3, hp.y) * step(hp.y, 2.3);   // тень под полкой
+            } else {
+              if (rd3.y < 0.) rc = mix(vec3(0.74, 0.71, 0.66), vec3(0.58, 0.56, 0.52), step(0.5, fract((floor(hp.x / 0.6) + floor(hp.z / 0.6)) * 0.5)));
+              else { rc = vec3(0.9); lamp = step(fract(hp.z / 1.5), 0.22) * boxc(hp.x, 1., 3.6, 0.05); }
+            }
+            rc = pow(rc, vec3(2.2));
+            float dk = 1. - 0.4 * clamp(t / 6., 0., 1.);
+            vec3 envS = envRefl(R, seed + sid * 0.37);
+            vec3 gcol = mix(rc * dk * (uSkyCol * 0.12 + 0.08 + 0.3 * lamp), envS, fres * 0.5) + uSunCol * spec;
+            float awn = step(0.45, hs2);
+            float shY = 2.45 - 1.3 * clamp(uSunDir.y, 0., 1.);
+            gcol *= 1. - 0.45 * awn * smoothstep(shY - 0.3, shY + 0.3, y) * (1. - uNight);
+            vec3 wallS = wallC * lightW;
+            vec3 metal = pow(vec3(0.12, 0.12, 0.13), vec3(2.2)) * lightW * 2.;
+            vec3 c2 = mix(wallS * 0.92, metal, max(inWin, inDoor));
+            c2 = mix(c2, gcol, glassA);
+            c2 = mix(c2, pow(vec3(0.16, 0.15, 0.15), vec3(2.2)) * lightW * 1.6, inBay * boxc(y, 0., 0.45, mw.y) * (1. - inDoor));
+            c2 = mix(c2, wallS * 1.1, (1. - inBay) * boxc(y, 0., 3.25, mw.y));
+            float fasc = boxc(sxm, 0.1, 4.5, mw.x) * boxc(y, 3.3, 4.0, mw.y);
+            // буквы: в клетке 0.31 × 0.38 м — узор 3 × 5 точек по хешу, похожий на надпись
+            float nl = 4. + floor(hash12(vec2(sid, 5.1)) * 6.), lx0 = 2.3 - nl * 0.155;
+            vec2 gq = vec2((sxm - lx0) / 0.31, (y - 3.46) / 0.38);
+            vec2 gi = floor(gq), gg = floor(fract(gq) * vec2(4., 5.));
+            float ltr = step(0.38, hash12(vec2(gi.x * 7. + gg.x, gg.y) + sid * 13.1 + seed)) * step(gg.x, 2.5) * step(0., gq.x) * step(gq.x, nl) * step(0., gq.y) * step(gq.y, 1.);
+            ltr *= clamp(1.5 - max(mw.x / 0.06, mw.y / 0.06), 0., 1.);
+            vec3 scl = pow(sc, vec3(2.2)), ltc = dot(sc, vec3(0.33)) > 0.55 ? vec3(0.02) : vec3(0.85, 0.83, 0.77);
+            c2 = mix(c2, mix(scl, ltc, ltr) * lightW, fasc);
+            c2 = mix(c2, wallS * 1.18, boxc(y, 4.0, 4.14, mw.y));
+            c2 *= 1. - 0.4 * boxc(y, 3.86 - 0.12 * clamp(uSunDir.y, 0., 1.), 4.0, mw.y) * (1. - uNight);
+            float inA = 0.;
+            if (awn > 0.5) {
+              // маркиза: полосатая ткань, сверху светлее (скат к солнцу), фестоны по нижнему краю
+              float ay = clamp((y - 2.62) / 0.63, 0., 1.);
+              float val = max(step(2.74, y), step(length(vec2(fract(sxm / 0.29) - 0.5, (y - 2.74) / 0.12)), 0.5));
+              inA = boxc(sxm, 0.15, 4.45, mw.x) * boxc(y, 2.62, 3.25, mw.y) * val;
+              vec3 ac = pow(mix(sc, vec3(0.93, 0.91, 0.85), train(sxm, 0.5, 0.25, mw.x) * step(0.35, fract(hs2 * 5.))), vec3(2.2));
+              c2 = mix(c2, ac * (uSkyCol * (0.45 + 0.35 * ay) + uSunCol * (0.25 + 0.75 * clamp(uSunDir.y, 0., 1.)) * (0.3 + 0.7 * ay) + uGroundCol * 0.1), inA);
+            }
+            float on2 = step(0.22, hs);
+            vec3 e2 = (rc * vec3(1., 0.88, 0.7) * dk * (0.3 + 1.2 * lamp) * glassA * on2 * SHOP_GLOW * 0.24 * (1. - inA) + scl * fasc * (1. - ltr) * SIGN_GLOW * 0.35 + ltc * ltr * fasc * SIGN_GLOW * 1.2) * uNight;
+            col = mix(col, c2, fk);
+            emis = mix(emis, e2, fk);
+          }
+          #endif
         }
         }
       } else if (landmark) {
@@ -488,10 +799,37 @@
       float ln = vnoise(vW.xz * 0.9 + vW.y * 0.6) * 0.55 + vnoise(vW.xz * 2.6 - vW.y * 2.1) * 0.45;
       float lk = leaf * clamp(1. - dist / 900., 0., 1.);
       float tex = mix(1., 0.7 + 0.6 * ln, lk);
+      if (vPart < 0.5 && dist < 120.) tex *= 0.78 + 0.4 * vnoise(vec2((vW.x + vW.z) * 9., vW.y * 1.3));   // кора
       float ao = leaf > 0.5 ? mix(0.5, 1.08, smoothstep(0.25, 0.95, vY)) : mix(0.55, 1.0, clamp(vY * 3., 0., 1.));
       vec3 col = base * tex * ao * (uSkyCol * (0.5 + 0.35 * n.y) + uSunCol * wrap * 0.85 + uGroundCol * 0.12);
       col += base * uSunCol * pow(max(dot(-V, uSunDir), 0.), 6.) * 0.3 * leaf;   // листва на просвет
       if (vPart > 3.5) col += vec3(1.0, 0.82, 0.55) * 2.2 * uNight * uHdr;                // плафон фонаря ночью
+      col += landingLight(vW, n) * base;
+      col = pow(col, vec3(1. / 2.2));
+      gl_FragColor = vec4(applyFog(col, vW), 1.);
+    }`;
+  /* листва ближних деревьев: карточки с текстурой веток и листьев поверх кроны (js: leafCards, leafTexture).
+     Нормаль карточки — от центра кроны, поэтому крона освещена как объём, а край у неё рваный, а не гранёный.
+     У границы ближней зоны карточки растворяются по альфе (без щелчка при смене детализации). */
+  const LEAF_VS = TREE_VS.replace('varying float vY;', 'varying float vY; varying vec2 vUv; varying float vD;')
+    .replace('vY = position.y;', 'vY = position.y; vUv = uv; vD = d / uRange.y;');
+  const LEAF_FS = LOGF + COMMON + `
+    uniform sampler2D uLeaf;
+    varying vec3 vW; varying vec3 vN; varying vec3 vC; varying float vPart; varying float vY; varying vec2 vUv; varying float vD;
+    void main(){
+      #include <logdepthbuf_fragment>
+      vec4 tx = texture2D(uLeaf, vUv);
+      vec2 tsz = fwidth(vUv) * 256.;
+      float a = tx.a * (1. + max(0., log2(max(tsz.x, tsz.y))) * 0.32);   // на дальних мипах листья не редеют
+      if (a < mix(0.5, 1.02, smoothstep(0.72, 1., vD))) discard;
+      vec3 n = normalize(vN);
+      vec3 base = pow(vC, vec3(2.2)) * (0.62 + 0.62 * tx.r) * mix(vec3(1.), vec3(1.08, 1.02, 0.86), tx.g);
+      vec3 V = normalize(uCamPos - vW);
+      float sd = dot(n, uSunDir);
+      float wrap = clamp((sd + 0.5) / 1.5, 0., 1.);
+      float ao = mix(0.55, 1.1, smoothstep(0.3, 0.95, vY));
+      vec3 col = base * ao * (uSkyCol * (0.5 + 0.35 * n.y) + uSunCol * wrap * 0.85 + uGroundCol * 0.12);
+      col += base * uSunCol * pow(max(dot(-V, uSunDir), 0.), 5.) * 0.45;   // листва на просвет
       col += landingLight(vW, n) * base;
       col = pow(col, vec3(1. / 2.2));
       gl_FragColor = vec4(applyFog(col, vW), 1.);
@@ -750,19 +1088,30 @@
       this.time = 0;
       this.hours = 12;
       this.weather = { vis: 30000, cover: 0.25, base: 1500, wind: [0, 0], gust: 0, turb: 0 };
+      // постройка по кусочкам во время полёта (см. BuildQueue внизу файла): не больше ~3 мс на кадр
+      this.buildQueue = new BuildQueue(3);
     }
 
     async load(progress) {
       const p = progress || (() => {});
+      // шаг с показом: полоса загрузки успевает перерисоваться (иначе последние шаги идут одним куском и полоса стоит)
+      const pf = async (f, msg) => { p(f, msg); await frame(); };
       p(0.02, 'Загружаем карту города…');
-      if (!(window.CITY_DATA && window.CITY_DATA[this.cityId])) await loadScript(this.city.files[0]);
+      // все три файла читаются одновременно (в фоновом потоке, если можно), ждём по порядку
+      const id = this.cityId, F = this.city.files;
+      const need = (G) => !(window[G] && window[G][id]);
+      const xf = F && F[2];
+      const pData = need('CITY_DATA') ? loadCityFile(F[0], 'CITY_DATA', id, 'data') : null;
+      const pTex = need('CITY_TEX') ? loadCityFile(F[1], 'CITY_TEX', id, 'tex') : null;
+      const pExtra = xf && need('CITY_EXTRA') ? loadCityFile(xf, 'CITY_EXTRA', id, 'extra') : null;
+      if (pTex) pTex.catch(() => {}); if (pExtra) pExtra.catch(() => {});
+      if (pData) await pData;
       p(0.12, 'Загружаем снимки земли…');
-      if (!(window.CITY_TEX && window.CITY_TEX[this.cityId])) await loadScript(this.city.files[1]);
+      if (pTex) await pTex;
       // деревья, парки, дороги и заметные места (data/<город>_extra.js) — по желанию: без них город строится как раньше
-      const xf = this.city.files && this.city.files[2];
-      if (xf && !(window.CITY_EXTRA && window.CITY_EXTRA[this.cityId])) {
+      if (pExtra) {
         p(0.16, 'Загружаем парки и улицы…');
-        try { await loadScript(xf); } catch (e) { console.warn('Нет данных о парках и улицах', e.message); }
+        try { await pExtra; } catch (e) { console.warn('Нет данных о парках и улицах', e.message); }
       }
       this.data = window.CITY_DATA[this.cityId];
       this.tex = window.CITY_TEX[this.cityId];
@@ -779,21 +1128,22 @@
       await this.buildGround();
       p(0.3, 'Строим кварталы…');
       await this.buildBuildings((f) => p(0.3 + f * 0.55, 'Строим кварталы… ' + Math.round(f * 100) + '%'));
-      p(0.87, 'Размечаем полосы аэропортов…');
+      await pf(0.87, 'Размечаем полосы аэропортов…');
       this.buildAirports();
-      p(0.9, 'Наводим мосты…');
-      this.buildBridges();
-      p(0.92, 'Размечаем улицы и ставим фонари…');
+      await pf(0.9, 'Наводим мосты…');
+      await this.buildBridges();
+      await pf(0.92, 'Размечаем улицы и ставим фонари…');
       try { this.buildStreets(); } catch (e) { console.warn('Улицы', e); }
       try { this.buildFences(); } catch (e) { console.warn('Ограды', e); }
-      p(0.94, 'Ставим знаменитые здания…');
+      await pf(0.94, 'Ставим знаменитые здания…');
       try { this.landmarks = window.Landmarks ? Landmarks.build(this, this.cityId) : null; } catch (e) { console.warn('Landmarks.build', e); this.landmarks = null; }
-      p(0.95, 'Сажаем деревья…');
+      await pf(0.95, 'Сажаем деревья…');
       try { this.trees = new TreeSys(this); } catch (e) { console.warn('Деревья', e); this.trees = null; }
       try { this.buildPlaces(); } catch (e) { console.warn('Вывески', e); }
-      p(0.96, 'Зажигаем небо…');
+      await pf(0.96, 'Зажигаем небо…');
       this.buildSky();
       this.setTime(12);
+      await pf(0.97, 'Запускаем машины и катера…');
       // машины, люди и катера (js/life.js) — если модуль подключён
       try { this.life = window.Life && Life.build ? Life.build(this, this.cityId) : null; } catch (e) { console.warn('Life.build', e); this.life = null; }
       p(1, 'Готово');
@@ -812,13 +1162,15 @@
     async buildGround() {
       const t = this.tex, d = this.data;
       const mk = async (src, rect) => {
-        let img = await loadImage(src);
+        let img = typeof src === 'string' ? await loadImage(src) : src; // ImageBitmap — уже раскодировано фоновым потоком
         if (rect && SEA_FIX[this.cityId]) img = this.seaFix(img, rect, SEA_FIX[this.cityId]);
         const tx = new THREE.Texture(img);
         tx.flipY = false; // строки картинки идут с севера на юг — как ось Z мира
         tx.anisotropy = this.renderer.capabilities.getMaxAnisotropy();
         tx.minFilter = THREE.LinearMipmapLinearFilter;
         tx.needsUpdate = true;
+        // раскодированная картинка (ImageBitmap, ~15–60 МБ) после загрузки в видеокарту не нужна — кроме снимка для карт (wide)
+        if (src !== t.wide && typeof ImageBitmap !== 'undefined') tx.onUpdate = () => { for (const q of [src, img]) if (q instanceof ImageBitmap) try { q.close(); } catch (e) { /* уже */ } };
         return { tx, img };
       };
       const wide = await mk(t.wide), wideM = await mk(t.wideMask, d.wide), core = await mk(t.core), coreM = await mk(t.coreMask, d.core);
@@ -971,7 +1323,7 @@
     /* ---------- здания ---------- */
     async buildBuildings(progress) {
       const d = this.data;
-      this.bldMat = new THREE.ShaderMaterial({ uniforms: this.U, vertexShader: BLD_VS, fragmentShader: BLD_FS, extensions: { derivatives: true }, defines: this.qLevel >= 2 ? { HQ: 1, UHQ: 1 } : this.qLevel >= 1 ? { HQ: 1 } : {} });
+      this.bldMat = new THREE.ShaderMaterial({ uniforms: this.U, vertexShader: BLD_VS, fragmentShader: BLD_FS, extensions: { derivatives: true }, defines: bldDefines(this.qLevel, this.cityId) });
       // у моделей знаковых зданий нет атрибута aF — подставляем нули
       this.bldMat.defaultAttributeValues = Object.assign({}, this.bldMat.defaultAttributeValues, { aF: [0, 0] });
       this.boxMat = new THREE.ShaderMaterial({ uniforms: this.U, vertexShader: BOXI_VS, fragmentShader: BOXI_FS });
@@ -989,7 +1341,7 @@
         let mesh = null;
         try { mesh = this.buildChunk(ch, G); } catch (e) { console.warn('Квартал не построен', ci, e); }
         if (mesh) { this.scene.add(mesh); this.chunks.push({ mesh, cx: ch.cx, cz: ch.cz }); }
-        if (performance.now() - t0 > 40) { progress(ci / total); await frame(); t0 = performance.now(); }
+        if (performance.now() - t0 > (this.sliceMs || 40)) { progress(ci / total); await frame(); t0 = performance.now(); }
       }
       progress(1);
       this.bldStat.ms = Math.round(performance.now() - this.bldStat.t0);
@@ -1051,9 +1403,12 @@
         const s2 = frac(seed * 7.13 + 0.37), s3 = frac(seed * 13.7 + 0.71);
         const isPart = (flags & 16) !== 0;
         const halfW = area / Math.max(per, 1);   // примерно половина ширины дома
+        // терминалы, ангары и прочие большие здания на аэродроме: стекло и металл, плоская металлическая крыша
+        const aero = area > 800 && h - minh > 3.5 && (kind === 13 || kind === 0 || kind === 3 || kind === 4 || kind === 5 || kind === 11) && this.inAerodrome(mx, mz);
         // стиль фасада и цвет стен (если цвет не настоящий — палитра города)
-        const st = pickStyle(city, facade, kind, h, area, per * per / Math.max(area, 1), seed, minh);
-        if (ext && !(flags & 4)) { const c = wallColor(LK, st, kind, wmat, h, s2); const vary = 0.94 + seed * 0.1; wr = c[0] * vary; wg = c[1] * vary; wb = c[2] * vary; }
+        const st = aero ? (h - minh > 16 ? 3 : 11) : pickStyle(city, facade, kind, h, area, per * per / Math.max(area, 1), seed, minh);
+        if (aero) { const c = seed < 0.5 ? [0.74, 0.77, 0.8] : seed < 0.8 ? [0.62, 0.67, 0.72] : [0.82, 0.82, 0.8]; wr = c[0]; wg = c[1]; wb = c[2]; }
+        else if (ext && !(flags & 4)) { const c = wallColor(LK, st, kind, wmat, h, s2); const vary = 0.94 + seed * 0.1; wr = c[0] * vary; wg = c[1] * vary; wb = c[2] * vary; }
         else { const vary = 0.88 + seed * 0.2; wr *= vary; wg *= vary; wb *= vary; }
         const wcol = [wr, wg, wb];
         // форма крыши: точная из данных, иначе старый код, иначе — по обычаю города
@@ -1063,8 +1418,9 @@
         // Дубай: виллы почти все с плоскими светлыми крышами — угаданные сборкой скаты оставляем лишь у пятой части
         if (city === 'dubai' && ext && !(flags & 64) && (shape === 1 || shape === 2 || shape === 8 || shape === 10) && s3 >= 0.2) shape = 0;
         if ((outer || (Q === 0 && !(flags & 64))) && shape !== 4 && shape !== 5 && shape !== 7) shape = 0;
+        if (aero && shape !== 4 && shape !== 11) { shape = 0; roofH = 0; }
         let addRoof = false, autoH = roofH < 0.6;
-        if (shape === 0 && !outer && Q >= 1 && roofH < 0.6 && !(flags & 64) && minh < 1 && !isPart && h > 3.5 && h < 60) {
+        if (shape === 0 && !aero && !outer && Q >= 1 && roofH < 0.6 && !(flags & 64) && minh < 1 && !isPart && h > 3.5 && h < 60) {
           const a = autoRoof(city, kind, h, area, st, s3);
           if (a) { shape = a; addRoof = true; }
         }
@@ -1074,7 +1430,8 @@
         const top = addRoof ? h + roofH : h;
         let roofCol;
         // цвет из данных — только настоящий (roof:colour) или в старых данных без ext; угаданный сборкой — по палитре города
-        if ((rr || rg || rb) && (!ext || (flags & 8))) roofCol = [rr / 255, rg / 255, rb / 255];
+        if (aero) roofCol = s3 < 0.6 ? [0.76, 0.78, 0.8] : [0.62, 0.66, 0.7];
+        else if ((rr || rg || rb) && (!ext || (flags & 8))) roofCol = [rr / 255, rg / 255, rb / 255];
         else roofCol = roofColor(LK, shape, rmat, s2, s3, city, kind);
         // витрины на стенах вдоль заметных улиц (по маске дорог), высокий первый этаж
         let shopW = null;
@@ -1112,7 +1469,7 @@
             const L = Math.hypot(dx, dz);
             if (L < 0.05) continue;
             const nx = s * dz / L, nz = -s * dx / L;
-            const fl = fBase + (k === 0 && shopW && shopW[j] ? 1 : 0);
+            const fl = fBase + (k === 0 && shopW && shopW[j] ? 1 : 0) + (WMAT_CLS[wmat] || 0) * 4;
             T.wall(x1, z1, x2, z2, minh, wallTop, nx, nz, s, wcol, pu, pu + L, wallStyle, fh, fl);
             pu += L;
           }
@@ -1439,7 +1796,8 @@
             e.ils = { freq: f || null, courseTrue: e.hdg, courseMag: wrap360(e.hdg - mv), gsAngle: 3, locX: e.opp.x + e.ux * 300, locZ: e.opp.z + e.uz * 300, gsX: e.x + e.ux * 300, gsZ: e.z + e.uz * 300 };
           }
           this.runways.push(rw);
-          this.buildRunwayMesh(rw, e1, e2);
+          // покрытие и разметку полос рисует js/airports.js (одна сетка на город); без него — прежние текстуры
+          (this._rwPend || (this._rwPend = [])).push([rw, e1, e2]);
           // огни
           const nx = -uz, nz = ux;
           const hw = r.w / 2 + 1.5;
@@ -1469,7 +1827,11 @@
           }
         }
       }
-      // рулёжные огни: синие по краям не рисуем (нет данных), только ВПП
+      // рулёжки, перроны, знаки, огни рулёжек, вышка — js/airports.js
+      this.apx = null;
+      try { if (window.Airports) this.apx = Airports.build(this); } catch (e) { console.warn('Аэропорты', e); this.apx = null; }
+      if (!this.apx) for (const q of this._rwPend || []) this.buildRunwayMesh(q[0], q[1], q[2]);
+      this._rwPend = null;
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(lights.pos, 3));
       geo.setAttribute('aCol', new THREE.Float32BufferAttribute(lights.col, 3));
@@ -1978,7 +2340,7 @@
     }
 
     /* ---------- мосты ---------- */
-    buildBridges() {
+    async buildBridges() {
       const pos = [], nor = [], col = [], uvw = [];
       const quad = (a, b, c, d, n, cl) => {
         for (const v of [a, b, c, a, c, d]) { pos.push(v[0], v[1], v[2]); nor.push(n[0], n[1], n[2]); col.push(cl[0], cl[1], cl[2]); uvw.push(0, v[1], 0.5); }
@@ -1992,12 +2354,39 @@
           const a = br.p[i - 1], b = br.p[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
           for (let s = 0; s <= L; s += 15) { const t = L ? s / L : 0; mark(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t); }
         }
+        // отрезки мостов из дорог склеиваем в цепочки по общим концам (мост в данных часто разрезан, бывают куски по 5 м)
+        const segs = [], em = new Map(), kk = (q) => Math.round(q[0] * 2) * 1000003 + Math.round(q[1] * 2);
         for (const rd of X.roads) {
           const p = rd.p;
           if (!rd.b || !p || p.length < 4) continue;
-          const pp = []; let L = 0;
-          for (let i = 0; i < p.length; i += 2) { pp.push([p[i], p[i + 1]]); if (i) L += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]); }
-          if (L < 12 || L > 400) continue;
+          const pp = []; for (let i = 0; i < p.length; i += 2) pp.push([p[i], p[i + 1]]);
+          for (const q of [pp[0], pp[pp.length - 1]]) { const k = kk(q); let e = em.get(k); if (!e) em.set(k, (e = [])); e.push(segs.length); }
+          segs.push({ pp, rd });
+        }
+        const used = new Uint8Array(segs.length);
+        const chains = [];
+        for (let i0 = 0; i0 < segs.length; i0++) {
+          if (used[i0]) continue;
+          used[i0] = 1;
+          let pp = segs[i0].pp.slice();
+          for (let side = 0; side < 2; side++) {
+            for (let guard = 0; guard < 50; guard++) {
+              const e = em.get(kk(pp[pp.length - 1]));
+              if (!e || e.length !== 2) break;
+              const j = used[e[0]] ? e[1] : e[0];
+              if (used[j]) break;
+              used[j] = 1;
+              const q = segs[j].pp, fwd = kk(q[0]) === kk(pp[pp.length - 1]);
+              pp = pp.concat((fwd ? q : q.slice().reverse()).slice(1));
+            }
+            pp.reverse();
+          }
+          chains.push({ pp, rd: segs[i0].rd });
+        }
+        for (const { pp, rd } of chains) {
+          let L = 0;
+          for (let i = 1; i < pp.length; i++) L += Math.hypot(pp[i][0] - pp[i - 1][0], pp[i][1] - pp[i - 1][1]);
+          if (L < 12 || L > 600) continue;
           let wet = 0;
           for (let k = 1; k < 6; k++) { const t = k / 6, i = Math.min(pp.length - 2, Math.floor(t * (pp.length - 1))), f = t * (pp.length - 1) - i; if (this.isWater(pp[i][0] + (pp[i + 1][0] - pp[i][0]) * f, pp[i][1] + (pp[i + 1][1] - pp[i][1]) * f)) wet++; }
           if (!wet) continue;
@@ -2006,62 +2395,185 @@
           list.push({ p: pp, w: rd.l ? rd.l * 3.4 + 2 : [22, 15, 11, 8][rd.c] || 8, l: 1, rail: 0, small: 1 });
         }
       }
-      for (const br of list) {
-        const p = br.p;
+      // старые каменные мосты через реку: арки, опоры с волнорезами, парапеты, карниз (цвет камня по городу)
+      const ARCH = { paris: [0.76, 0.71, 0.62], london: [0.68, 0.66, 0.62], spb: [0.58, 0.52, 0.5], rome: [0.8, 0.74, 0.63], moscow: [0.64, 0.62, 0.59] }[this.cityId];
+      // четырёхугольник с нормалью по треугольнику, повёрнутой в сторону h (наружу); без h — центр грани от оси (hc)
+      const UP = [0, 1, 0], DN = [0, -1, 0];
+      const add = (a, b, c, d, cl, h) => {
+        const ux = b[0] - a[0], uy = b[1] - a[1], uz = b[2] - a[2], vx = d[0] - a[0], vy = d[1] - a[1], vz = d[2] - a[2];
+        let nx = uy * vz - uz * vy, ny = uz * vx - ux * vz, nz = ux * vy - uy * vx; const nl = Math.hypot(nx, ny, nz) || 1;
+        if (h && nx * h[0] + ny * h[1] + nz * h[2] < 0) { nx = -nx; ny = -ny; nz = -nz; }
+        quad(a, b, c, d, [nx / nl, ny / nl, nz / nl], cl);
+      };
+      const rng = [];   // начало вершин каждого моста и его середина — для разбивки на куски (отсечение по пирамиде видимости)
+      // мост в данных часто разрезан на несколько отрезков: склеиваем их по общим концам, чтобы высота была общей,
+      // а съезды были только на настоящих концах (иначе посреди реки настил ныряет к воде)
+      const ekey = (q) => Math.round(q[0] * 2) * 1000003 + Math.round(q[1] * 2);
+      const par = list.map((_, i) => i), fnd = (i) => { while (par[i] !== i) i = par[i] = par[par[i]]; return i; };
+      const ends = new Map(), gLen = new Float64Array(list.length), gWet = new Uint8Array(list.length);
+      list.forEach((br, i) => {
+        if (br.p.length < 2) return;
+        for (const q of [br.p[0], br.p[br.p.length - 1]]) { const k = ekey(q), a = ends.get(k); if (a) { for (const j of a) par[fnd(j)] = fnd(i); a.push(i); } else ends.set(k, [i]); }
+      });
+      list.forEach((br, i) => {
+        const p = br.p; let l = 0, wt = 0;
+        for (let k = 1; k < p.length; k++) {
+          const sl = Math.hypot(p[k][0] - p[k - 1][0], p[k][1] - p[k - 1][1]); l += sl;
+          for (let ss = 0; ss < sl && !wt; ss += 10) { const t = ss / sl; if (this.isWater(p[k - 1][0] + (p[k][0] - p[k - 1][0]) * t, p[k - 1][1] + (p[k][1] - p[k - 1][1]) * t)) wt = 1; }
+        }
+        const g = fnd(i); gLen[g] += l; if (wt) gWet[g] = 1;
+      });
+      let tY = performance.now();
+      for (let bi = 0; bi < list.length; bi++) {
+        // порциями: при перелёте по глобусу ~10 мс, за экраном загрузки ~40 мс (полоса и глобус не замирают)
+        if (performance.now() - tY > (this.sliceMs || 40)) { await frame(); tY = performance.now(); }
+        const br = list[bi], p = br.p;
         if (p.length < 2) continue;
         if (this.lmPlan && this.lmPlan.skipBridge && this.lmPlan.skipBridge(br)) continue;
         let L = 0; const acc = [0];
         for (let i = 1; i < p.length; i++) { L += Math.hypot(p[i][0] - p[i - 1][0], p[i][1] - p[i - 1][1]); acc.push(L); }
-        let wet = 0;
-        for (let i = 0; i < p.length; i++) if (this.isWater(p[i][0], p[i][1])) wet++;
+        if (L < 1) continue;
+        rng.push(pos.length, (p[0][0] + p[p.length - 1][0]) / 2, (p[0][1] + p[p.length - 1][1]) / 2);
+        // точка и направление на расстоянии s от начала
+        const at = (s) => {
+          let i = 1; while (i < acc.length - 1 && acc[i] < s) i++;
+          const a = p[i - 1], b = p[i], l = (acc[i] - acc[i - 1]) || 1, t = clamp((s - acc[i - 1]) / l, 0, 1);
+          return [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, (b[0] - a[0]) / l, (b[1] - a[1]) / l];
+        };
+        // над водой ли и где берега: точки через ~10 м вдоль пролёта
+        let wet = 0, s0 = -1, s1 = -1;
+        const NS = Math.max(8, Math.ceil(L / 10));
+        for (let k = 0; k <= NS; k++) { const ss = L * k / NS, q = at(ss); if (this.isWater(q[0], q[1])) { wet++; if (s0 < 0) s0 = ss; s1 = ss; } }
         const overWater = wet > 0;
-        const H = br.small ? clamp(2.5 + L * 0.03, 3, 8) : overWater ? clamp(L * 0.035, 10, 42) : 6 + 1.5 * (br.l - 1);
-        const ramp = Math.min(L / 3, overWater ? 260 : 60);
-        const hy = (s) => { const t = clamp(Math.min(s, L - s) / ramp, 0, 1); return 0.3 + (H - 0.3) * (t * t * (3 - 2 * t)); };
+        // высота и съезды — по всему мосту (склеенные отрезки): GL — общая длина, ow — где-то над водой
+        const g = fnd(bi), GL = Math.max(L, gLen[g]), ow = overWater || gWet[g] > 0;
+        const j0 = ends.get(ekey(p[0])).length > 1, j1 = ends.get(ekey(p[p.length - 1])).length > 1;
+        // малые мосты над водой — не ниже 6.5 м (под ними ходят катера), съезды короче
+        const H = br.small ? (ow ? clamp(3 + GL * 0.05, 6.5, 10) : clamp(2.5 + GL * 0.03, 3, 8)) : ow ? clamp(GL * 0.035, 10, 42) : 6 + 1.5 * (br.l - 1);
+        const ramp = Math.max(1, Math.min(br.small && ow ? Math.min(GL / 5, 40) : Math.min(GL / 3, ow ? 260 : 60), L * (j0 || j1 ? 0.95 : 0.5)));
+        const hy = (ss) => { const t = Math.min(j0 ? 1 : clamp(ss / ramp, 0, 1), j1 ? 1 : clamp((L - ss) / ramp, 0, 1)); return 0.3 + (H - 0.3) * (t * t * (3 - 2 * t)); };
         const w = br.w / 2;
+        const stone = !!ARCH && overWater && !br.rail && L < 320 && s1 - s0 > 8 && this.qLevel >= 1;   // на «Низком» — без арок
         const deck = br.rail ? [0.36, 0.33, 0.3] : [0.33, 0.33, 0.34];
-        const side = [0.58, 0.56, 0.52];
-        for (let i = 0; i < p.length - 1; i++) {
-          const [x1, z1] = p[i], [x2, z2] = p[i + 1];
-          const dx = x2 - x1, dz = z2 - z1, l = Math.hypot(dx, dz) || 1;
-          const nx = -dz / l * w, nz = dx / l * w;
-          const y1 = hy(acc[i]), y2 = hy(acc[i + 1]);
-          const th = 1.6;
-          const A = [x1 - nx, y1, z1 - nz], B = [x1 + nx, y1, z1 + nz], C = [x2 + nx, y2, z2 + nz], D = [x2 - nx, y2, z2 - nz];
-          quad(A, D, C, B, [0, 1, 0], deck);
-          const Ab = [A[0], y1 - th, A[2]], Bb = [B[0], y1 - th, B[2]], Cb = [C[0], y2 - th, C[2]], Db = [D[0], y2 - th, D[2]];
-          quad(Ab, A, B, Bb, [0, 0, 0].map((_, k) => [ -dx / l, 0, -dz / l][k]), side);
-          quad(B, C, Cb, Bb, [nx / w, 0, nz / w], side);
-          quad(D, A, Ab, Db, [-nx / w, 0, -nz / w], side);
-          quad(Ab, Bb, Cb, Db, [0, -1, 0], side);
-          // перила
-          const rh = 1.1;
-          quad([B[0], y1, B[2]], [C[0], y2, C[2]], [C[0], y2 + rh, C[2]], [B[0], y1 + rh, B[2]], [nx / w, 0, nz / w], side);
-          quad([D[0], y2, D[2]], [A[0], y1, A[2]], [A[0], y1 + rh, A[2]], [D[0], y2 + rh, D[2]], [-nx / w, 0, -nz / w], side);
-          // опоры
-          if (y1 > 4 && i % 2 === 0) {
-            const s = 1.4;
-            const px = x1, pz = z1;
-            const cs = [[px - s, pz - s], [px + s, pz - s], [px + s, pz + s], [px - s, pz + s]];
-            for (let k = 0; k < 4; k++) {
-              const a = cs[k], b = cs[(k + 1) % 4];
-              const ex = b[0] - a[0], ez = b[1] - a[1], el = Math.hypot(ex, ez);
-              quad([a[0], 0, a[1]], [a[0], y1 - th, a[1]], [b[0], y1 - th, b[1]], [b[0], 0, b[1]], [ez / el, 0, -ex / el], side);
+        const side = stone ? ARCH : [0.58, 0.56, 0.52];
+        const edge = side.map((v) => Math.min(1, v * 1.1));
+        const ring = side.map((v) => v * 0.88);
+        const th = stone ? 1.2 : 1.6, pH = stone ? 1.0 : 1.05, pT = stone ? 0.45 : 0.3;
+        // арки (каменные) или опоры в воде
+        const arches = [], piers = [];
+        if (overWater && H > 4) {
+          const z0 = Math.max(s0 - 3, 2), z1 = Math.min(s1 + 3, L - 2), len = z1 - z0;
+          if (stone && len > 6) {
+            const n = Math.max(1, Math.round(len / clamp(len / 5, 12, 26))), sp = len / n, pt = clamp(sp * 0.2, 2.2, 4.5);
+            for (let k = 0; k < n; k++) {
+              const a = z0 + k * sp + (k ? pt / 2 : 0), b = z0 + (k + 1) * sp - (k < n - 1 ? pt / 2 : 0);
+              let mn = 1e9; for (let q = 0; q <= 8; q++) mn = Math.min(mn, hy(a + (b - a) * q / 8));
+              const rise = Math.min(mn - th - 1.3, (b - a) * 0.5);
+              if (rise > 1.2) arches.push([a, b, rise]);
+              if (k) piers.push([z0 + k * sp, pt, 1]);
             }
+          } else if (len > 50) {
+            const n = Math.max(1, Math.round(len / 45));
+            for (let k = 1; k < n; k++) piers.push([z0 + len * k / n, 2.4, 0]);
+          }
+        } else if (H > 4) for (let ss = 40; ss < L - 25; ss += 40) if (hy(ss) > 4.5) piers.push([ss, 2.8, 2]);
+        const spring = 0.6;
+        const archY = (ss) => { for (const [a, b, r] of arches) if (ss > a && ss < b) { const u = (2 * ss - a - b) / (b - a); return spring + r * Math.sqrt(Math.max(0, 1 - u * u)); } return null; };
+        // точки вдоль моста: изломы, несколько точек на съездах, по своду арки — через ~2 м (мостов в городе тысячи — без лишних вершин)
+        const S = acc.slice();
+        const nr = stone ? 4 : overWater ? 2 : 1;
+        for (let k = 1; k <= nr; k++) S.push(Math.min(L, ramp * k / nr), Math.max(0, L - ramp * k / nr));
+        for (const [a, b] of arches) { const n = Math.max(5, Math.ceil((b - a) / 3.2)); for (let k = 0; k <= n; k++) S.push(a + 0.01 + (b - a - 0.02) * k / n); }
+        S.sort((a, b) => a - b);
+        const rich = stone || (overWater && !br.small);   // карниз и толстый парапет — у каменных и больших мостов через реку
+        for (let k = 0; k < S.length - 1; k++) {
+          const sa = S[k], sb = S[k + 1];
+          if (sb - sa < 0.05) continue;
+          const qa = at(sa), qb = at(sb + 1e-3 > L ? L : sb), ya = hy(sa), yb = hy(sb);
+          const na = [-qa[3], qa[2]], nb = [-qb[3], qb[2]];
+          const P = (q, nn, off, y) => [q[0] + nn[0] * off, y, q[1] + nn[1] * off];
+          // настил
+          add(P(qa, na, -w, ya), P(qb, nb, -w, yb), P(qb, nb, w, yb), P(qa, na, w, ya), deck, UP);
+          const ra = archY(sa + 0.02), rb = archY(sb - 0.02), inArch = ra !== null && rb !== null;
+          for (const sd of [1, -1]) {
+            const o = sd * w, OUT = [sd * na[0], 0, sd * na[1]], IN = [-OUT[0], 0, -OUT[2]];
+            if (!rich) {
+              // малый мост: боковая грань до верха парапета, верх и внутренняя грань парапета
+              const ii = o - sd * pT;
+              add(P(qa, na, o, ya - th), P(qb, nb, o, yb - th), P(qb, nb, o, yb + pH), P(qa, na, o, ya + pH), side, OUT);
+              add(P(qa, na, o, ya + pH), P(qb, nb, o, yb + pH), P(qb, nb, ii, yb + pH), P(qa, na, ii, ya + pH), edge, UP);
+              add(P(qa, na, ii, ya), P(qb, nb, ii, yb), P(qb, nb, ii, yb + pH), P(qa, na, ii, ya + pH), side, IN);
+              continue;
+            }
+            // нижний край стены: свод арки, у каменного моста вне арок — до воды, у обычного — низ балки
+            const ba = inArch ? ra : stone ? -1 : ya - th, bb = inArch ? rb : stone ? -1 : yb - th;
+            // стена от свода (или низа) до верха парапета; у свода — полоса клинчатых камней
+            if (inArch) {
+              add(P(qa, na, o, ba), P(qb, nb, o, bb), P(qb, nb, o, bb + 0.9), P(qa, na, o, ba + 0.9), ring, OUT);
+              add(P(qa, na, o, ba + 0.9), P(qb, nb, o, bb + 0.9), P(qb, nb, o, yb + pH), P(qa, na, o, ya + pH), side, OUT);
+            } else add(P(qa, na, o, ba), P(qb, nb, o, bb), P(qb, nb, o, yb + pH), P(qa, na, o, ya + pH), side, OUT);
+            // карниз по краю настила: выступ 0.22 м (лицевая грань и верх)
+            const e = o + sd * 0.22;
+            add(P(qa, na, e, ya - 0.5), P(qb, nb, e, yb - 0.5), P(qb, nb, e, yb - 0.08), P(qa, na, e, ya - 0.08), edge, OUT);
+            add(P(qa, na, o, ya - 0.08), P(qb, nb, o, yb - 0.08), P(qb, nb, e, yb - 0.08), P(qa, na, e, ya - 0.08), edge, UP);
+            // парапет: верх (светлый) и внутренняя грань
+            const ii = o - sd * pT;
+            add(P(qa, na, o, ya + pH), P(qb, nb, o, yb + pH), P(qb, nb, ii, yb + pH), P(qa, na, ii, ya + pH), edge, UP);
+            add(P(qa, na, ii, ya), P(qb, nb, ii, yb), P(qb, nb, ii, yb + pH), P(qa, na, ii, ya + pH), side.map((v) => v * 0.94), IN);
+          }
+          // низ: свод арки или низ балки
+          if (inArch) add(P(qa, na, -w, ra), P(qb, nb, -w, rb), P(qb, nb, w, rb), P(qa, na, w, ra), ring.map((v) => v * 0.85), DN);
+          else if (!stone) add(P(qa, na, -w, ya - th), P(qb, nb, -w, yb - th), P(qb, nb, w, yb - th), P(qa, na, w, ya - th), side.map((v) => v * 0.8), DN);
+        }
+        // опоры: каменные — с волнорезами вверх и вниз по течению, в воде — стенка поперёк моста, на суше — столбы
+        for (const [ss, pt, kind] of piers) {
+          const q = at(ss), nn = [-q[3], q[2]], dd = [q[2], q[3]], top = kind === 1 ? spring + 0.4 : hy(ss) - th;
+          const pp = (a, c, y) => [q[0] + dd[0] * a + nn[0] * c, y, q[1] + dd[1] * a + nn[1] * c];
+          const pa = (a, b2, c, d, cl) => add(a, b2, c, d, cl, [(a[0] + b2[0] + c[0] + d[0]) / 4 - q[0], 0.3, (a[2] + b2[2] + c[2] + d[2]) / 4 - q[1]]);
+          if (kind === 1) {
+            for (const sd of [1, -1]) {
+              const c0 = sd * w, c1 = sd * (w + pt * 0.9);
+              pa(pp(-pt / 2, c0, -1), pp(0, c1, -1), pp(0, c1, top), pp(-pt / 2, c0, top), ring);
+              pa(pp(0, c1, -1), pp(pt / 2, c0, -1), pp(pt / 2, c0, top), pp(0, c1, top), ring);
+              const cap = pp(0, c0, top + pt * 0.7);                                                         // шапка волнореза
+              pa(pp(-pt / 2, c0, top), pp(0, c1, top), cap, cap, edge);
+              pa(pp(0, c1, top), pp(pt / 2, c0, top), cap, cap, edge);
+            }
+            // грани опоры под сводами
+            for (const sg of [-1, 1]) pa(pp(sg * pt / 2, -w, -1), pp(sg * pt / 2, w, -1), pp(sg * pt / 2, w, top), pp(sg * pt / 2, -w, top), ring);
+          } else {
+            const hw = kind === 0 ? w * 0.75 : 1.4, ht = kind === 0 ? pt / 2 : 1.4;
+            const cs = [[-ht, -hw], [ht, -hw], [ht, hw], [-ht, hw]];
+            for (let m = 0; m < 4; m++) { const a = cs[m], b = cs[(m + 1) % 4]; pa(pp(a[0], a[1], -1), pp(b[0], b[1], -1), pp(b[0], b[1], top), pp(a[0], a[1], top), side); }
           }
         }
       }
       if (!pos.length) return;
-      const geo = new THREE.BufferGeometry();
-      geo.setAttribute('position', new THREE.Float32BufferAttribute(pos, 3));
-      geo.setAttribute('normal', new THREE.Float32BufferAttribute(nor, 3));
-      geo.setAttribute('aCol', new THREE.Float32BufferAttribute(col, 3));
-      geo.setAttribute('aUV', new THREE.Float32BufferAttribute(uvw, 3));
       const mat = this.bldMat.clone();
       mat.uniforms = this.U;
       mat.side = THREE.DoubleSide;
-      const mesh = new THREE.Mesh(geo, mat);
-      this.scene.add(mesh);
+      // куски по 2 км: мосты вне кадра не рисуются
+      const CH = new Map();
+      for (let i = 0; i < rng.length; i += 3) {
+        const a = rng[i], b = i + 3 < rng.length ? rng[i + 3] : pos.length;
+        if (b <= a) continue;
+        const k = Math.floor(rng[i + 1] / 2000) * 100003 + Math.floor(rng[i + 2] / 2000);
+        let c = CH.get(k); if (!c) CH.set(k, (c = [])); c.push(a, b);
+      }
+      for (const r of CH.values()) {
+        let n = 0; for (let i = 0; i < r.length; i += 2) n += r[i + 1] - r[i];
+        const P = new Float32Array(n), N = new Float32Array(n), C = new Float32Array(n), U = new Float32Array(n);
+        let o = 0;
+        for (let i = 0; i < r.length; i += 2) for (let j = r[i]; j < r[i + 1]; j++, o++) { P[o] = pos[j]; N[o] = nor[j]; C[o] = col[j]; U[o] = uvw[j]; }
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.BufferAttribute(P, 3));
+        geo.setAttribute('normal', new THREE.BufferAttribute(N, 3));
+        geo.setAttribute('aCol', new THREE.BufferAttribute(C, 3));
+        geo.setAttribute('aUV', new THREE.BufferAttribute(U, 3));
+        geo.computeBoundingSphere();
+        for (const k in geo.attributes) geo.attributes[k].onUpload(dropArray);
+        this.scene.add(new THREE.Mesh(geo, mat));
+      }
     }
 
     /* ---------- небо и облака ---------- */
@@ -2134,6 +2646,7 @@
     }
 
     update(dt, camera, ac) {
+      this.buildQueue.begin();
       this.time += dt;
       // ночные огни в HDR, когда кадр идёт через постобработку (js/post.js выключена на «Низком» и без «кино»)
       const S = this.settings;
@@ -2202,6 +2715,74 @@
       try { this.updatePlaces(dt, camera); } catch (e) { console.warn('Вывески', e); this.signs = null; }
       // машины, люди, катера
       if (this.life) { try { this.life.update(dt, camera, this, ac); } catch (e) { console.warn('Life.update', e); try { this.life.dispose(); } catch (e2) {} this.life = null; } }
+      if (this.apx) { try { this.apx.update(dt, camera); } catch (e) { console.warn('Аэропорты', e); this.apx = null; } }
+      // отложенные постройки — в остаток бюджета кадра (хотя бы одна задача за кадр)
+      this.buildQueue.run(camera);
+    }
+
+    /* Подготовить город к первому кадру, пока закрыт экран загрузки: деревья, вывески и машины вокруг камеры,
+       все шейдеры (в том числе ночные огни, которые иначе собирались бы посреди полёта рывком) и загрузка
+       геометрии и текстур в видеокарту. camera уже стоит на месте старта; render() рисует обычный кадр. */
+    async prewarm(camera, ac, render) {
+      const t0 = performance.now();
+      const bq = this.buildQueue;
+      // между шагами отдаём кадр: экран загрузки не замирает (и вкладка в фоне не мешает — запасной таймер)
+      const yieldF = () => new Promise((r) => { let d = false; const f = () => { if (!d) { d = true; setTimeout(r, 0); } }; requestAnimationFrame(f); setTimeout(f, 120); });
+      // деревья: первая порция вокруг камеры без ограничения по времени (как раньше на первом кадре — но до показа)
+      // при перелёте по глобусу (sliceMs ≤ 12) — те же объёмы, но порциями по ~12 мс: глобус остаётся плавным
+      const fine = this.sliceMs <= 12, slice = fine ? 12 : 60;
+      for (let i = 0, n = fine ? 30 : 3; i < n; i++) { bq.boost = slice; this.update(0, camera, ac); await yieldF(); }
+      for (let i = 0, n = fine ? 40 : 8; i < n && bq.size; i++) { bq.flush(fine ? 10 : 50, camera); await yieldF(); }
+      // шейдеры — порциями по ~10 мс (каждая порция — отдельная задача: глобус при перелёте и полоса загрузки не замирают).
+      // compile получает «сцену-заместитель»: свет и туман те же (через прототип), а обходит она только свою порцию объектов
+      const objs = [];
+      this.scene.traverse((o) => { if (o.material) objs.push(o); });
+      let i = 0;
+      while (i < objs.length) {
+        const t1 = performance.now(), from = i, proxy = Object.create(this.scene);
+        proxy.traverse = (cb) => { for (let k = from; k < objs.length; k++) { i = k + 1; cb(objs[k]); if (performance.now() - t1 > 10) break; } };
+        try { this.renderer.compile(proxy, camera); } catch (e) { console.warn('prewarm compile', e); break; }
+        if (i <= from) break;
+        await yieldF();
+      }
+      // загрузка в видеокарту того, что видно со старта, — тоже порциями: кадр в маленькую цель, где видна только часть объектов
+      // (видимость возвращается сразу, в той же задаче). Цель — как кадр сцены (sRGB), чтобы шейдеры были те же
+      const r = this.renderer, rt = new THREE.WebGLRenderTarget(64, 64);
+      rt.texture.encoding = THREE.sRGBEncoding; rt.isXRRenderTarget = true;
+      const vis = objs.map((o) => o.visible), prevRT = r.getRenderTarget(), sm = r.shadowMap, sc = this.scene;
+      let k = 0, n = 24;
+      while (k < objs.length) {
+        const t1 = performance.now();
+        for (let j = 0; j < objs.length; j++) objs[j].visible = vis[j] && j >= k && j < k + n;
+        // без карты теней (иначе каждая порция перерисовывает её целиком) и без пересчёта матриц всей сцены после первой порции;
+        // шейдеры те же — включённость теней в них не меняется
+        const au = sm.autoUpdate, nu = sm.needsUpdate, ma = sc.matrixWorldAutoUpdate;
+        if (k > 0) { sm.autoUpdate = false; sm.needsUpdate = false; sc.matrixWorldAutoUpdate = false; }
+        try { r.setRenderTarget(rt); r.render(sc, camera); } catch (e) { k = objs.length; }
+        finally {
+          for (let j = 0; j < objs.length; j++) objs[j].visible = vis[j];
+          r.setRenderTarget(prevRT); sm.autoUpdate = au; sm.needsUpdate = nu; sc.matrixWorldAutoUpdate = ma;
+        }
+        k += n;
+        const dt = performance.now() - t1;
+        n = dt < 4 ? n * 2 : dt > 12 ? Math.max(4, n >> 1) : n;
+        await yieldF();
+      }
+      rt.dispose();
+      // добор шейдеров (тени, свет — почти всё уже готово) и настоящий кадр
+      try { this.renderer.compile(this.scene, camera); } catch (e) { console.warn('prewarm compile', e); }
+      await yieldF();
+      try { if (render) render(); } catch (e) { console.warn('prewarm render', e); }
+      await yieldF();
+      try { if (render) render(); } catch (e) { /* нарисуется в обычном кадре */ }
+      this.prewarmMs = Math.round(performance.now() - t0);
+    }
+
+    /* в границах аэродрома (bbox из данных) — для стиля терминалов и ангаров */
+    inAerodrome(x, z) {
+      const A = this._aeroBB || (this._aeroBB = (this.data.airports || []).filter((a) => a.bbox).map((a) => a.bbox));
+      for (const b of A) if (x > b[0] && x < b[2] && z > b[1] && z < b[3]) return true;
+      return false;
     }
 
     /* ILS: отклонения для выбранной полосы */
@@ -2230,14 +2811,23 @@
       ac.nav.distThr = Math.hypot(ac.p.x - end.x, ac.p.z - end.z);
     }
 
-    dispose() {
+    /* keep — массив: материалы не освобождать, а сложить туда (их шейдеры пригодятся следующему городу) */
+    dispose(keep) {
       if (this.life) { try { this.life.dispose(); } catch (e) {} this.life = null; }
+      if (this.apx) { try { this.apx.dispose(); } catch (e) {} this.apx = null; }
       if (this.trees) { try { this.trees.dispose(); } catch (e) {} this.trees = null; }
       if (this.signs) for (const s of this.signs) if (s.mesh) this.dropSign(s);
       if (this.signGeo) this.signGeo.dispose();
       if (this.landmarks) { try { this.landmarks.dispose(); } catch (e) {} this.landmarks = null; }
-      this.scene.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) { (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { for (const k in m.uniforms || {}) { const v = m.uniforms[k].value; if (v && v.isTexture) v.dispose(); } m.dispose(); }); } });
+      this.scene.traverse((o) => { if (o.geometry) o.geometry.dispose(); if (o.material) { (Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => { for (const k in m.uniforms || {}) { const v = m.uniforms[k].value; if (v && v.isTexture) v.dispose(); } for (const k in m) { const v = m[k]; if (v && v.isTexture) v.dispose(); } if (keep) { if (!keep.includes(m)) keep.push(m); } else m.dispose(); }); } });
       while (this.scene.children.length) this.scene.remove(this.scene.children[0]);
+      this.buildQueue.clear();
+      // данные города (≈40 МБ строк) больше не держим: при возвращении в город файл прочитается заново
+      const id = this.cityId;
+      for (const G of ['CITY_DATA', 'CITY_TEX', 'CITY_EXTRA']) if (window[G] && window[G][id]) delete window[G][id];
+      for (const f of (this.city.files || [])) document.querySelectorAll('script[src="' + f + '"]').forEach((el) => el.remove());
+      this.data = this.tex = this.extra = null;
+      this.blds = null; this.grid = null; this.chunks = [];
     }
   }
 
@@ -2336,6 +2926,15 @@
       brick: [[0.62, 0.38, 0.3], [0.68, 0.46, 0.34], [0.56, 0.36, 0.3]], flat: FLAT.grey, pitch: 'tile' },
   };
   const cityLook = (id) => LOOKS[id] || LOOKS.nyc;
+  /* дефайны шейдера зданий: HQ/UHQ — по качеству; FACADE — материалы стен вблизи (ближе FACADE_D м), CITY — палитра материалов */
+  const CITY_CODE = { nyc: 0, moscow: 1, spb: 2, paris: 3, london: 4, tokyo: 5, dubai: 6, istanbul: 7, rome: 8, sydney: 9 };
+  function bldDefines(q, city, off) {
+    const d = q >= 2 ? { HQ: 1, UHQ: 1 } : q >= 1 ? { HQ: 1 } : {};
+    if (q >= 1 && !off) Object.assign(d, { FACADE: 1, FACADE_D: q >= 2 ? '420.0' : '260.0', CITY: CITY_CODE[city] || 0 });
+    return d;
+  }
+  // материал стен из данных (ext[3]) → класс для шейдера (aF.y, биты 2–4): 1 кирпич, 2 бетон, 3 стекло, 4 камень, 5 штукатурка, 6 металл, 7 дерево
+  const WMAT_CLS = [0, 1, 2, 3, 4, 5, 6, 7, 4, 4, 4, 4];
 
   /* стиль фасада по типу здания и городу (номера стилей — в шапке шейдера зданий) */
   function pickStyle(city, facade, kind, h, area, elong, seed, minh) {
@@ -2505,10 +3104,10 @@
 
   /* накопитель вершин для домов: позиция, нормаль, цвет, aUV, aF */
   class GB {
-    constructor() { this.pos = []; this.nor = []; this.col = []; this.uvw = []; this.ff = []; this.idx = []; this.n = 0; }
+    constructor() { this.pos = []; this.nor = []; this.col = []; this.uvw = []; this.ff = []; this.tp = []; this.idx = []; this.n = 0; }
     /* вершина без треугольника (для общих вершин стен и плоских крыш); возвращает её номер */
     vx(x, y, z, nx, ny, nz, c, u, w, st, f0, f1) {
-      this.pos.push(x, y, z); this.nor.push(nx, ny, nz); this.col.push(c[0], c[1], c[2]); this.uvw.push(u, w, st); this.ff.push(f0, f1);
+      this.pos.push(x, y, z); this.nor.push(nx, ny, nz); this.col.push(c[0], c[1], c[2]); this.uvw.push(u, w, st); this.ff.push(f0, f1); this.tp.push(255);
       return this.n++;
     }
     /* отдельная вершина очередного треугольника */
@@ -2527,6 +3126,8 @@
       // 4 общие вершины и 2 треугольника (раньше — 6 отдельных вершин)
       const a = this.vx(x1, y0, z1, nx, 0, nz, c, u1, y0, st, f0, f1), b = this.vx(x2, y0, z2, nx, 0, nz, c, u2, y0, st, f0, f1);
       const d = this.vx(x2, y1, z2, nx, 0, nz, c, u2, y1, st, f0, f1), e = this.vx(x1, y1, z1, nx, 0, nz, c, u1, y1, st, f0, f1);
+      // метры до верха стены (для карниза в шейдере): у верхних вершин 0, у нижних — высота стены
+      this.tp[a] = this.tp[b] = Math.min(254, y1 - y0); this.tp[d] = this.tp[e] = 0;
       if (s > 0) this.idx.push(a, d, b, a, e, d); else this.idx.push(a, b, d, a, d, e);
     }
     /* коробка без дна (повёрнута на угол ang вокруг вертикали) */
@@ -2559,12 +3160,12 @@
     mesh(mat, stat) {
       if (!this.n) return null;
       // сжатые атрибуты: нормаль и цвет — байтами, этаж и флаги — байтами; индексы — 16 бит, если вершин мало (34 байта на вершину вместо 56)
-      const n = this.n, N = this.nor, C = this.col, F = this.ff;
+      const n = this.n, N = this.nor, C = this.col, F = this.ff, TP = this.tp;
       const nor = new Int8Array(n * 4), col = new Uint8Array(n * 4), ff = new Uint8Array(n * 2);
       for (let i = 0; i < n; i++) {
         nor[i * 4] = Math.round(N[i * 3] * 127); nor[i * 4 + 1] = Math.round(N[i * 3 + 1] * 127); nor[i * 4 + 2] = Math.round(N[i * 3 + 2] * 127);
         col[i * 4] = Math.min(255, Math.max(0, Math.round(C[i * 3] * 255))); col[i * 4 + 1] = Math.min(255, Math.max(0, Math.round(C[i * 3 + 1] * 255))); col[i * 4 + 2] = Math.min(255, Math.max(0, Math.round(C[i * 3 + 2] * 255)));
-        ff[i * 2] = Math.min(255, Math.round(F[i * 2] * 10)); ff[i * 2 + 1] = F[i * 2 + 1];
+        ff[i * 2] = Math.min(255, Math.round(F[i * 2] * 10)); ff[i * 2 + 1] = F[i * 2 + 1]; col[i * 4 + 3] = Math.round(TP[i]);
       }
       const geo = new THREE.BufferGeometry();
       geo.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
@@ -2578,7 +3179,7 @@
       geo.index.onUpload(dropArray);
       // после загрузки в видеокарту копия вершин в памяти страницы не нужна (сотни мегабайт на большом городе)
       for (const k in geo.attributes) geo.attributes[k].onUpload(dropArray);
-      this.pos = this.nor = this.col = this.uvw = this.ff = this.idx = null;
+      this.pos = this.nor = this.col = this.uvw = this.ff = this.tp = this.idx = null;
       return new THREE.Mesh(geo, mat);
     }
   }
@@ -2684,18 +3285,27 @@
     // 0 лиственное
     out[0][0] = make((add) => {
       add(cyl(0.022, 0.034, 0.52, 6), T(0, 0.26, 0), 0);
-      const c = [0, 0.62, 0];
-      blob(add, 0.27, 1, 0, 0.64, 0, c);
-      blob(add, 0.19, 0, 0.15, 0.56, 0.06, c); blob(add, 0.19, 0, -0.12, 0.58, -0.1, c);
-      blob(add, 0.17, 0, 0.02, 0.81, -0.03, c); blob(add, 0.17, 0, -0.05, 0.54, 0.15, c, 2);
+      // сучья от верха ствола к частям кроны (видны снизу и в просветах листвы)
+      for (const [bx, by, bz] of [[0.15, 0.6, 0.06], [-0.12, 0.62, -0.1], [0.02, 0.8, -0.03], [-0.05, 0.58, 0.15]]) {
+        const dx = bx, dy = by - 0.45, dz = bz, L = Math.hypot(dx, dy, dz), br = cyl(0.007, 0.016, L, 5);
+        br.translate(0, L / 2, 0);
+        const q = new THREE.Quaternion().setFromUnitVectors(new THREE.Vector3(0, 1, 0), new THREE.Vector3(dx / L, dy / L, dz / L));
+        add(br, new THREE.Matrix4().compose(new THREE.Vector3(0, 0.45, 0), q, new THREE.Vector3(1, 1, 1)), 0);
+      }
+      // внутренний объём кроны (тёмнее); силуэт и листву дают карточки (leafCards)
+      const c = [0, 0.62, 0], kb = 0.74;
+      blob(add, 0.27 * kb, 1, 0, 0.64, 0, c, 2);
+      blob(add, 0.19 * kb, 0, 0.15, 0.56, 0.06, c, 2); blob(add, 0.19 * kb, 0, -0.12, 0.58, -0.1, c, 2);
+      blob(add, 0.17 * kb, 0, 0.02, 0.81, -0.03, c, 2); blob(add, 0.17 * kb, 0, -0.05, 0.54, 0.15, c, 2);
     });
     out[1][0] = make((add) => { add(cyl(0.02, 0.03, 0.46, 3), T(0, 0.23, 0), 0); blob(add, 0.3, 0, 0, 0.64, 0, [0, 0.6, 0], 1, 1, 0.92, 1); });
     // 1 ель
     out[0][1] = make((add) => {
       add(cyl(0.02, 0.03, 0.3, 5), T(0, 0.15, 0), 0);
-      add(new THREE.ConeGeometry(0.24, 0.44, 8), T(0, 0.38, 0), 1);
-      add(new THREE.ConeGeometry(0.18, 0.38, 8), T(0, 0.62, 0), 1);
-      add(new THREE.ConeGeometry(0.11, 0.32, 7), T(0, 0.84, 0), 1);
+      // конусы чуть меньше силуэта: снаружи — карточки лапника (out[2][1])
+      add(new THREE.ConeGeometry(0.2, 0.42, 8), T(0, 0.38, 0), 2);
+      add(new THREE.ConeGeometry(0.15, 0.36, 8), T(0, 0.62, 0), 2);
+      add(new THREE.ConeGeometry(0.095, 0.3, 7), T(0, 0.84, 0), 1);
     });
     out[1][1] = make((add) => { add(cyl(0.02, 0.03, 0.2, 3), T(0, 0.1, 0), 0); add(new THREE.ConeGeometry(0.23, 0.86, 6), T(0, 0.57, 0), 1); });
     // 2 пальма: изогнутый ствол и поникшие листья
@@ -2725,8 +3335,8 @@
     out[0][3] = make((add) => {
       const tr = cyl(0.022, 0.036, 0.76, 6); tr.translate(0, 0.38, 0); tr.rotateZ(0.06); add(tr, null, 0);
       const c = [0.03, 0.8, 0];
-      blob(add, 0.3, 1, 0.03, 0.8, 0, c, 1, 1, 0.33, 1);
-      blob(add, 0.2, 0, 0.21, 0.77, 0.08, c, 1, 1, 0.42, 1); blob(add, 0.2, 0, -0.16, 0.78, -0.1, c, 2, 1, 0.42, 1);
+      blob(add, 0.3 * 0.8, 1, 0.03, 0.8, 0, c, 2, 1, 0.33, 1);
+      blob(add, 0.2 * 0.8, 0, 0.21, 0.77, 0.08, c, 2, 1, 0.42, 1); blob(add, 0.2 * 0.8, 0, -0.16, 0.78, -0.1, c, 2, 1, 0.42, 1);
     });
     out[1][3] = make((add) => { add(cyl(0.022, 0.034, 0.74, 3), T(0, 0.37, 0), 0); blob(add, 0.36, 0, 0, 0.8, 0, [0, 0.8, 0], 1, 1, 0.3, 1); });
     // 4 кипарис: узкая свеча
@@ -2740,7 +3350,104 @@
       add(new THREE.BoxGeometry(0.06, 0.012, 0.028), T(0.16, 0.972, 0), 4);
     });
     out[1][5] = make((add) => { add(cyl(0.01, 0.014, 1, 3), T(0, 0.5, 0), 3); add(new THREE.BoxGeometry(0.17, 0.014, 0.02), T(0.08, 0.98, 0), 4); });
+    // карточки листвы для ближних крон: лиственное и пиния
+    out[2] = [];
+    out[2][0] = leafCards([[0, 0.64, 0, 0.27, 40], [0.15, 0.56, 0.06, 0.19, 16], [-0.12, 0.58, -0.1, 0.19, 16], [0.02, 0.81, -0.03, 0.17, 15], [-0.05, 0.54, 0.15, 0.17, 13]], [0, 0.62, 0], 0.115, 1);
+    out[2][1] = coneCards([[0.16, 0.24, 0.44, 34], [0.40, 0.18, 0.38, 24], [0.68, 0.11, 0.32, 14]], 0.075);
+    out[2][3] = leafCards([[0.03, 0.8, 0, 0.3, 36], [0.21, 0.77, 0.08, 0.2, 14], [-0.16, 0.78, -0.1, 0.2, 14]], [0.03, 0.8, 0], 0.11, 0.36);
     return out;
+  }
+  /* карточки листвы: по count штук на поверхности каждой части кроны [x, y, z, r, count]; размер карточки sz (в долях высоты) */
+  /* карточки лапника по поверхности ярусов ели: [низ яруса, радиус, высота, число] */
+  function coneCards(tiers, sz) {
+    const P = [], N = [], UV = [], A = [], I = [];
+    let sd = 4271, k = 0;
+    const rnd = () => { sd = (sd * 16807) % 2147483647; return sd / 2147483647; };
+    for (const [y0, R, Hc, cnt] of tiers) for (let c = 0; c < cnt; c++, k++) {
+      const v = Math.pow(rnd(), 1.4) * 0.85, th = (c + rnd() * 0.6) / cnt * 6.283 * 2.618;
+      const r = R * (1 - v) * (0.86 + 0.18 * rnd()), ca = Math.cos(th), sa = Math.sin(th);
+      const cx = ca * r, cy = y0 + v * Hc, cz = sa * r;
+      // нормаль конуса наружу-вверх; карточка — лапа, свисающая вниз-наружу
+      const sl = R / Hc, nl = Math.hypot(1, sl);
+      const n = [ca / nl, sl / nl, sa / nl];
+      const t = [-sa, 0, ca], b = [ca * 0.45, -0.89, sa * 0.45];   // вдоль и вниз по лапе
+      const s = sz * (0.8 + 0.45 * rnd()) * (1.1 - v * 0.5);
+      const u0 = (k % 2) * 0.5, v0 = (Math.floor(k / 2) % 2) * 0.5, base = P.length / 3;
+      for (const [i, j] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        P.push(cx + (t[0] * i + b[0] * j) * s, cy + (t[1] * i + b[1] * j) * s * 0.7, cz + (t[2] * i + b[2] * j) * s);
+        N.push(n[0], n[1], n[2]); UV.push(u0 + (i + 1) * 0.25, v0 + (j + 1) * 0.25); A.push(1);
+      }
+      I.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(UV, 2));
+    g.setAttribute('aPart', new THREE.Float32BufferAttribute(A, 1));
+    g.setIndex(I);
+    return g;
+  }
+  function leafCards(parts, cc, sz, flat) {
+    const P = [], N = [], UV = [], A = [], I = [];
+    let sd = 977;
+    const rnd = () => { sd = (sd * 16807) % 2147483647; return sd / 2147483647; };
+    const nrm = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+    const cross = (a, b) => [a[1] * b[2] - a[2] * b[1], a[2] * b[0] - a[0] * b[2], a[0] * b[1] - a[1] * b[0]];
+    let k = 0;
+    for (const [bx, by, bz, r, cnt] of parts) for (let c = 0; c < cnt; c++, k++) {
+      const d = nrm([rnd() * 2 - 1, (rnd() * 2 - 1) * flat + 0.15, rnd() * 2 - 1]);
+      const rr = r * (0.62 + 0.3 * rnd());
+      const cx = bx + d[0] * rr, cy = by + d[1] * rr * Math.max(flat, 0.5), cz = bz + d[2] * rr;
+      const pn = nrm([d[0] + (rnd() - 0.5) * 1.6, d[1] + (rnd() - 0.5) * 1.6, d[2] + (rnd() - 0.5) * 1.6]);
+      let t = nrm(cross(Math.abs(pn[1]) < 0.9 ? [0, 1, 0] : [1, 0, 0], pn)), b = cross(pn, t);
+      const an = rnd() * 6.283, ca = Math.cos(an), sa = Math.sin(an);
+      const t2 = [t[0] * ca + b[0] * sa, t[1] * ca + b[1] * sa, t[2] * ca + b[2] * sa];
+      b = cross(pn, t2); t = t2;
+      const s = sz * (0.75 + 0.5 * rnd());
+      // нормаль для света — между направлением от центра кроны и от центра части (объёмная крона)
+      const sh = nrm([(cx - cc[0]) * 0.6 + d[0] * 0.4, (cy - cc[1]) * 0.6 + d[1] * 0.4 + 0.12, (cz - cc[2]) * 0.6 + d[2] * 0.4]);
+      const u0 = (k % 2) * 0.5, v0 = (Math.floor(k / 2) % 2) * 0.5, base = P.length / 3;
+      for (const [i, j] of [[-1, -1], [1, -1], [1, 1], [-1, 1]]) {
+        P.push(cx + (t[0] * i + b[0] * j) * s, cy + (t[1] * i + b[1] * j) * s, cz + (t[2] * i + b[2] * j) * s);
+        N.push(sh[0], sh[1], sh[2]); UV.push(u0 + (i + 1) * 0.25, v0 + (j + 1) * 0.25); A.push(1);
+      }
+      I.push(base, base + 1, base + 2, base, base + 2, base + 3);
+    }
+    const g = new THREE.BufferGeometry();
+    g.setAttribute('position', new THREE.Float32BufferAttribute(P, 3));
+    g.setAttribute('normal', new THREE.Float32BufferAttribute(N, 3));
+    g.setAttribute('uv', new THREE.Float32BufferAttribute(UV, 2));
+    g.setAttribute('aPart', new THREE.Float32BufferAttribute(A, 1));
+    g.setIndex(I);
+    return g;
+  }
+  /* текстура листвы 256×256: 4 пучка веток с листьями (R — тон листа, G — желтизна, A — форма); рисуется один раз */
+  let LEAF_TEX = null;
+  function leafTexture() {
+    if (LEAF_TEX) return LEAF_TEX;
+    const cv = document.createElement('canvas'); cv.width = cv.height = 256;
+    const g = cv.getContext('2d');
+    let sd = 4242; const rnd = () => { sd = (sd * 16807) % 2147483647; return sd / 2147483647; };
+    for (let q = 0; q < 4; q++) {
+      const ox = (q % 2) * 128 + 64, oy = Math.floor(q / 2) * 128 + 64;
+      g.save(); g.beginPath(); g.rect(ox - 64, oy - 64, 128, 128); g.clip();
+      // веточки
+      g.strokeStyle = 'rgba(60,40,0,1)'; g.lineWidth = 2;
+      for (let b = 0; b < 5; b++) { const a = rnd() * 6.283; g.beginPath(); g.moveTo(ox, oy); g.lineTo(ox + Math.cos(a) * 50, oy + Math.sin(a) * 50); g.stroke(); }
+      // листья: гуще к центру, по краю — редкие (рваный край кроны)
+      for (let l = 0; l < 280; l++) {
+        const rr = Math.pow(rnd(), 0.6) * 60, a = rnd() * 6.283;
+        const x = ox + Math.cos(a) * rr, y = oy + Math.sin(a) * rr, sz = 4.5 + rnd() * 5.5;
+        const v = Math.round(110 + rnd() * 145), yl = Math.round(rnd() * rnd() * 255);
+        g.fillStyle = 'rgb(' + v + ',' + yl + ',0)';
+        g.beginPath(); g.ellipse(x, y, sz, sz * 0.5, rnd() * 3.14, 0, 6.283); g.fill();
+      }
+      g.restore();
+    }
+    const t = new THREE.CanvasTexture(cv);
+    t.generateMipmaps = true; t.minFilter = THREE.LinearMipmapLinearFilter; t.magFilter = THREE.LinearFilter;
+    t.anisotropy = 4;
+    return (LEAF_TEX = t);
   }
 
   class TreeSys {
@@ -2778,7 +3485,16 @@
     prepare() {
       const w = this.w, X = w.extra, S = this.S;
       this.single = new Map();
+      // фонари и деревья врозь: дерево ближе 5.5 м к фонарю не ставим (иначе плафон торчит из кроны)
+      const LG = new Map(), lsp = w.lampSpots;
+      if (lsp) for (let i = 0; i < lsp.length; i += 4) { const k = Math.floor(lsp[i] / 6) * 100003 + Math.floor(lsp[i + 1] / 6); let a = LG.get(k); if (!a) LG.set(k, (a = [])); a.push(lsp[i], lsp[i + 1]); }
+      const nearLamp = (x, z) => {
+        const gx = Math.floor(x / 6), gz = Math.floor(z / 6);
+        for (let a = -1; a <= 1; a++) for (let b = -1; b <= 1; b++) { const l = LG.get((gx + a) * 100003 + gz + b); if (l) for (let i = 0; i < l.length; i += 2) if ((l[i] - x) ** 2 + (l[i + 1] - z) ** 2 < 30.25) return true; }
+        return false;
+      };
       const put = (x, z, h, sp, fl, rot) => {
+        if (sp !== 8 && LG.size && nearLamp(x, z)) return;
         const k = cellKey(Math.floor(x / S), Math.floor(z / S));
         let a = this.single.get(k); if (!a) this.single.set(k, (a = []));
         a.push(x, z, h, sp, fl, rot);
@@ -2843,6 +3559,8 @@
         const solid = mk(TREE_VS, TREE_FS, { uRange: rng }), dbl = mk(TREE_VS, TREE_FS, { uRange: rng }, { side: THREE.DoubleSide });
         this.mats.push([solid, solid, dbl, solid, solid, solid]);
       }
+      // листва ближних крон (только «Среднее» и «Высокое»)
+      if (C.RA > 0) this.leafMat = mk(LEAF_VS, LEAF_FS, { uRange: { value: new THREE.Vector2(0, C.RA) }, uLeaf: { value: leafTexture() } }, { side: THREE.DoubleSide });
       this.shMat = mk(SHADOW_VS, SHADOW_FS, { uRange: { value: new THREE.Vector2(0, C.RB) } }, {
         transparent: true, depthWrite: false, side: THREE.DoubleSide, blending: THREE.CustomBlending,
         blendSrc: THREE.ZeroFactor, blendDst: THREE.SrcColorFactor, blendEquation: THREE.AddEquation,
@@ -2856,6 +3574,7 @@
       const t = { lod, R, step, last: null, bufs: [], shadow: null };
       for (let g = 0; g < 6; g++) {
         const b = { n: 0, cap: 0, data: null, geo: null, mesh: null, base: this.geos[lod][g], stride: 8, mat: this.mats[lod][g] };
+        if (lod === 0 && this.leafMat && this.geos[2][g]) b.cards = this.geos[2][g];
         this.grow(b, lod ? 4096 : 1024);
         t.bufs.push(b);
       }
@@ -2885,6 +3604,17 @@
       if (b.mesh) { b.geo.dispose(); b.mesh.geometry = geo; }
       else { b.mesh = new THREE.Mesh(geo, b.mat); b.mesh.frustumCulled = false; b.mesh.visible = false; this.group.add(b.mesh); }
       b.geo = geo; b.ib = ib;
+      if (b.cards) {
+        // карточки листвы — те же копии (iPos, iCol), другая сетка-образец
+        const cg = new THREE.InstancedBufferGeometry();
+        cg.index = b.cards.index;
+        for (const k in b.cards.attributes) cg.setAttribute(k, b.cards.attributes[k]);
+        cg.setAttribute('iPos', geo.attributes.iPos); cg.setAttribute('iCol', geo.attributes.iCol);
+        cg.instanceCount = 0;
+        if (b.cmesh) { b.cgeo.dispose(); b.cmesh.geometry = cg; }
+        else { b.cmesh = new THREE.Mesh(cg, this.leafMat); b.cmesh.frustumCulled = false; b.cmesh.visible = false; this.group.add(b.cmesh); }
+        b.cgeo = cg;
+      }
     }
 
     /* одна клетка: деревья из данных, посадки в парках и лесах, сады у домов */
@@ -3071,6 +3801,7 @@
       }
       const upd = (b) => {
         b.geo.instanceCount = b.n; b.mesh.visible = b.n > 0;
+        if (b.cmesh) { b.cgeo.instanceCount = b.n; b.cmesh.visible = b.n > 0; }
         if (b.n) { b.ib.updateRange.offset = 0; b.ib.updateRange.count = b.n * b.stride; b.ib.needsUpdate = true; }
       };
       t.bufs.forEach(upd); if (sh) upd(sh);
@@ -3094,7 +3825,8 @@
       let near = false;
       if (need.length) {
         need.sort((a, b) => a[0] - b[0]);
-        const t0 = performance.now(), budget = this.first ? 150 : 4;
+        // доля общего бюджета построек кадра (world.buildQueue): обычно до 4 мс, при подготовке города — больше
+        const bq = this.w.buildQueue, t0 = performance.now(), budget = this.first ? (this.w.sliceMs <= 12 ? 12 : 150) : Math.min(bq.frameBudget > 10 ? bq.frameBudget : 4, Math.max(0.5, bq.left()));
         for (const [d, i, j] of need) {
           this.addCell(i, j);
           if (d < C.RB + 150) near = true;
@@ -3114,8 +3846,9 @@
     dispose() {
       if (this.group.parent) this.group.parent.remove(this.group);
       this.group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
-      if (this.geos) for (const l of this.geos) for (const g of l) g.dispose();
+      if (this.geos) for (const l of this.geos) for (const g of l) if (g) g.dispose();
       for (const l of this.mats) for (const m of l) m.dispose();
+      if (this.leafMat) this.leafMat.dispose();
       this.shMat.dispose(); this.ptMat.dispose();
       this.cells.clear();
     }
@@ -3143,5 +3876,55 @@
     return inside;
   }
 
+  World.SH = { COMMON, LOGV, LOGF };   // общие куски шейдеров для js/airports.js
+  /* Очередь построек по кусочкам — чтобы тяжёлые постройки во время полёта не давали рывков.
+     world.buildQueue.push(fn, priority, x, z) — fn() выполнится в одном из ближайших кадров, в остатке бюджета кадра
+       (по умолчанию 3 мс на кадр вместе с потоковыми системами мира). Порядок: больше priority — раньше; если заданы x, z —
+       ещё и ближе к камере — раньше (priority − расстояние/1000). Возвращает задание: job.cancel() отменяет.
+       За кадр выполняется хотя бы одно задание, поэтому одно задание должно укладываться в ~2–3 мс: большое дробите.
+     world.buildQueue.left() — сколько мс бюджета осталось в этом кадре (для систем, которые стримят сами: деревья).
+     world.buildQueue.flush(ms) — выполнить всё (или ms миллисекунд) сразу: при подготовке города за экраном загрузки.
+     Задания одного города: при смене города очередь очищается (world.dispose). */
+  class BuildQueue {
+    constructor(budget) { this.budget = budget; this.q = []; this.t0 = 0; this.frameBudget = budget; this.boost = 0; this.done = 0; }
+    push(fn, priority, x, z) {
+      const j = { fn, p: priority || 0, x, z, dead: false, cancel() { this.dead = true; } };
+      this.q.push(j); this.dirty = true; // новые задания встают по своему месту при следующем run
+      return j;
+    }
+    get size() { return this.q.length; }
+    begin(ms) { this.t0 = performance.now(); this.frameBudget = ms || this.boost || this.budget; this.boost = 0; }
+    left() { return this.frameBudget - (performance.now() - this.t0); }
+    order(cam) {
+      const cx = cam ? cam.position.x : 0, cz = cam ? cam.position.z : 0;
+      for (const j of this.q) j.k = j.p - (j.x !== undefined ? Math.hypot(j.x - cx, j.z - cz) / 1000 : 0);
+      this.q.sort((a, b) => a.k - b.k);
+    }
+    run(cam) {
+      if (!this.q.length) return;
+      if (this.dirty || (this._n = (this._n || 0) + 1) % 15 === 1) { this.order(cam); this.dirty = false; }
+      let first = true;
+      while (this.q.length && (first || this.left() > 0)) {
+        const j = this.q.pop();
+        if (j.dead) continue;
+        first = false;
+        try { j.fn(); } catch (e) { console.warn('Отложенная постройка', e); }
+        this.done++;
+      }
+    }
+    flush(ms, cam) {
+      const t = performance.now();
+      this.order(cam);
+      while (this.q.length && (!ms || performance.now() - t < ms)) {
+        const j = this.q.pop();
+        if (j.dead) continue;
+        try { j.fn(); } catch (e) { console.warn('Отложенная постройка', e); }
+        this.done++;
+      }
+    }
+    clear() { for (const j of this.q) j.dead = true; this.q.length = 0; }
+  }
+
   window.World = World;
+  window.World.BuildQueue = BuildQueue;
 })();

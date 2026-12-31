@@ -126,6 +126,17 @@
         }
       }
     }
+    /* корпус судна: палуба на высоте yt, днище yb, нос (+Z) заострён на длине bow, корма — транец; борта сходятся к днищу;
+       dc — цвет палубы (иначе как борта), ox — сдвиг по X (поплавки катамарана). Днище не рисуем: оно под водой */
+    hull(w, L, yb, yt, bow, col, k, dc, ox) {
+      ox = ox || 0;
+      const a = w / 2, c = a * 0.7, z0 = -L / 2, z1 = L / 2, zs = z1 - bow;
+      const T = [[ox - a, yt, z0], [ox + a, yt, z0], [ox + a, yt, zs], [ox, yt, z1], [ox - a, yt, zs]];
+      const B = [[ox - c, yb, z0 + 0.4], [ox + c, yb, z0 + 0.4], [ox + c, yb, zs - bow * 0.1], [ox, yb, z1 - bow * 0.5], [ox - c, yb, zs - bow * 0.1]];
+      const ctr = [ox, (yb + yt) / 2, (z0 + zs) / 2], D = dc || col, kd = dc ? 0 : k;
+      this.tri(T[0], T[1], T[2], D, kd, 0, 0, ctr); this.tri(T[0], T[2], T[4], D, kd, 0, 0, ctr); this.tri(T[4], T[2], T[3], D, kd, 0, 0, ctr);
+      for (let i = 0; i < 5; i++) { const j = (i + 1) % 5; this.quad(T[i], T[j], B[j], B[i], col, k, 0, 0, ctr); }
+    }
     /* вертикальный цилиндр (трубы) */
     tubeY(cx, cz, y0, y1, r0, r1, n, col, k, e) {
       for (let i = 0; i < n; i++) {
@@ -240,17 +251,18 @@
 
   /* катера и корабли: нос +Z, ватерлиния y=0 */
   const BOAT_GEO = {
-    tram() { const g = new Geo(); g.box(0, -0.6, 0, 6, 1.6, 28, WHITE1, 1, 0, 0.05, 0.0); g.box(0, 0.9, 13.6, 3, 0.1, 1.2, WHITE1, 1); g.box(0, 1.0, -1.5, 5.4, 1.6, 20, GLASS, 0, 3, 0.04); g.box(0, 2.6, -1.5, 5.5, 0.2, 20.5, WHITE1, 2); g.box(0, 2.8, 6, 2.4, 1.0, 2.4, GLASS, 0, 3); return g; },
-    mouche() { const g = new Geo(); g.box(0, -0.6, 0, 8, 1.5, 42, WHITE1, 1, 0, 0.04); g.box(0, 0.9, -2, 7.4, 1.8, 32, GLASS, 0, 3, 0.08, 0.02); g.box(0, 2.7, -2, 7.2, 0.15, 31, WHITE1, 2); for (let i = -6; i <= 5; i++) g.box(0, 2.85, -2 + i * 2.6, 6.4, 0.5, 0.8, [0.5, 0.15, 0.12], 0); g.box(0, 2.85, 13.4, 2.6, 1.2, 2.2, GLASS, 0, 3); return g; },
-    cat() { const g = new Geo(); for (const sx of [-1, 1]) g.box(sx * 3.3, -0.8, 0, 2.2, 1.8, 34, WHITE1, 1, 0, 0.1, 0.03); g.box(0, 0.9, -1, 9, 0.4, 28, WHITE1, 1); g.box(0, 1.3, -1.5, 8.4, 2.2, 22, GLASS, 0, 3, 0.05, 0.05); g.box(0, 3.5, -1.5, 8.2, 0.25, 21, WHITE1, 2); g.box(0, 3.75, 6, 3, 1.2, 3, GLASS, 0, 3); return g; },
-    barge() { const g = new Geo(); g.box(0, -0.8, 0, 5.2, 1.7, 38, WHITE1, 1, 0, 0.02); g.box(0, 0.9, 2, 4.6, 0.4, 26, [0.3, 0.32, 0.3], 0); g.box(0, 0.9, -15, 4.2, 2.2, 6, WHITE1, 2); g.box(0, 2.1, -15, 4.24, 0.8, 5.4, GLASS, 0, 3); for (let i = 0; i < 5; i++) g.box(1.5 - i * 0.8, 1.3, 10, 0.5, 0.4, 0.5, [0.2, 0.55, 0.25], 0); return g; },
-    ferry() { const g = new Geo(); g.box(0, -1.4, 0, 13, 3.4, 58, WHITE1, 1, 0, 0.05, 0.03); g.box(0, 2.0, 0, 12, 2.6, 46, WHITE1, 1, 0, 0.02, 0.03); for (const sx of [-1, 1]) g.box(sx * 6.0, 2.8, 0, 0.06, 1.2, 42, GLASS, 0, 3); g.box(0, 4.6, 0, 10, 2.4, 30, W_, 0, 0, 0.04); for (const sx of [-1, 1]) g.box(sx * 5.0, 5.3, 0, 0.06, 1.0, 27, GLASS, 0, 3); g.box(0, 7.0, 11, 8, 1.8, 4, W_, 0); g.box(0, 7.6, 13.05, 7.6, 0.9, 0.06, GLASS, 0, 3); g.tubeY(0, -6, 7.0, 11.0, 1.3, 1.1, 10, WHITE1, 2); g.box(0, 10.3, -6, 2.3, 0.6, 2.3, DARK, 0); return g; },
-    taxi() { const g = new Geo(); g.box(0, -0.6, 0, 4, 1.5, 13, WHITE1, 1, 0, 0.1, 0.05); g.box(0, 0.4, 0, 4.04, 0.3, 12, WHITE1, 2); g.box(0, 0.9, -1.0, 3.4, 1.8, 6.5, GLASS, 0, 3, 0.08, 0.06); g.box(0, 2.7, -1.0, 3.5, 0.15, 6.8, WHITE1, 1); return g; },
-    yacht() { const g = new Geo(); g.box(0, -0.8, -1, 6.5, 2.0, 24, WHITE1, 1, 0, 0.12, 0.06); g.hexa([[-0.2, -0.8, 11], [0.2, -0.8, 11], [0.2, -0.8, 14], [-0.2, -0.8, 14], [-3.0, 1.2, 11], [3.0, 1.2, 11], [0.3, 1.2, 14.5], [-0.3, 1.2, 14.5]], WHITE1, 1); for (const sx of [-1, 1]) g.box(sx * 3.1, 0.2, 0, 0.06, 0.5, 16, GLASS, 0, 3); g.box(0, 1.2, -2, 5.2, 1.7, 14, WHITE1, 2, 0, 0.06, 0.08); g.box(0, 1.9, -2, 5.3, 0.6, 13, GLASS, 0, 3); g.box(0, 2.9, -3.5, 4.2, 1.3, 8, WHITE1, 2, 0, 0.1, 0.1); g.box(0, 3.4, -3.5, 4.25, 0.5, 7, GLASS, 0, 3); return g; },
-    speed() { const g = new Geo(); g.box(0, -0.4, 0, 2.6, 1.1, 7.5, WHITE1, 1, 0, 0.15, 0.1); g.hexa([[-0.1, -0.4, 3.7], [0.1, -0.4, 3.7], [0.1, -0.4, 4.6], [-0.1, -0.4, 4.6], [-1.1, 0.7, 3.6], [1.1, 0.7, 3.6], [0.1, 0.7, 4.8], [-0.1, 0.7, 4.8]], WHITE1, 1); g.box(0, 0.7, 0.6, 2.0, 0.6, 0.4, GLASS, 0, 0, 0.1); g.box(0, 0.7, -1.6, 2.1, 0.3, 2.6, [0.5, 0.35, 0.25], 0); return g; },
-    abra() { const g = new Geo(); g.box(0, -0.5, 0, 2.8, 1.2, 9, WHITE1, 1, 0, 0.1, 0.12); g.box(0, 0.7, 0, 2.2, 0.35, 7.4, [0.55, 0.38, 0.22], 0); for (const sx of [-1, 1]) for (const sz of [-3, 0, 3]) g.box(sx * 1.0, 0.7, sz, 0.08, 1.6, 0.08, [0.4, 0.28, 0.18], 0); g.box(0, 2.3, 0, 2.6, 0.12, 8, WHITE1, 2); return g; },
-    tanker() { const g = new Geo(); g.box(0, -6, 0, 24, 9, 150, WHITE1, 1, 0, 0.03, 0.02); g.box(0, -6, 0, 24.2, 3, 148, [0.12, 0.12, 0.13], 0); g.box(0, 3, 4, 22, 0.4, 110, [0.35, 0.36, 0.33], 0); for (let i = 0; i < 9; i++) g.tubeZ(0, 3.6, -45 + i * 12, -38 + i * 12, 0.6, 0.6, 6, [0.75, 0.42, 0.2], 0); g.box(0, 3, -64, 20, 14, 14, WHITE1, 2); g.box(0, 15, -60, 22, 2, 5, WHITE1, 2); for (const sx of [-1, 1]) for (let f = 0; f < 4; f++) g.box(sx * 10.03, 5 + f * 2.6, -64, 0.06, 1, 12, GLASS, 0, 3); g.tubeY(0, -68, 17, 24, 2.2, 2.0, 10, [0.15, 0.15, 0.16], 0); return g; },
+    tram() { const g = new Geo(); g.hull(6, 28, -0.7, 1.0, 5, WHITE1, 1, [0.42, 0.43, 0.45]); g.box(0, 1.0, -2, 5.2, 1.5, 19, GLASS, 0, 3); for (const sx of [-1, 1]) for (let i = 0; i < 9; i++) g.box(sx * 2.62, 1.0, -11.3 + i * 2.32, 0.05, 1.5, 0.2, WHITE1, 1); g.box(0, 2.5, -2, 5.5, 0.2, 20, WHITE1, 2); g.box(0, 2.7, 5, 2.4, 1.0, 2.4, GLASS, 0, 3); g.box(0, 3.7, 5, 2.6, 0.12, 2.6, WHITE1, 2); return g; },
+    mouche() { const g = new Geo(); g.hull(8, 42, -0.7, 0.9, 8, WHITE1, 1, [0.45, 0.45, 0.47]); g.box(0, 0.9, -3, 7.2, 1.8, 28, GLASS, 0, 3); for (const sx of [-1, 1]) for (let i = 0; i < 12; i++) g.box(sx * 3.62, 0.9, -16.6 + i * 2.5, 0.06, 1.8, 0.22, WHITE1, 1); g.box(0, 2.7, -3, 7.4, 0.15, 29, WHITE1, 2); for (let i = 0; i < 8; i++) g.box(0, 2.85, -15.5 + i * 2.6, 6.2, 0.45, 0.7, [0.5, 0.14, 0.12], 0); g.box(0, 2.85, 8.3, 2.8, 1.2, 2.2, GLASS, 0, 3); g.box(0, 4.05, 8.3, 3.0, 0.1, 2.4, WHITE1, 2); return g; },
+    cat() { const g = new Geo(); for (const sx of [-1, 1]) g.hull(2.2, 34, -0.8, 1.0, 6, WHITE1, 1, null, sx * 3.3); g.box(0, 0.9, -2, 9, 0.4, 26, WHITE1, 1); g.box(0, 1.3, -2.5, 8.4, 2.2, 21, GLASS, 0, 3, 0.05, 0.05); g.box(0, 3.5, -2.5, 8.2, 0.25, 20, WHITE1, 2); g.box(0, 3.75, 5, 3, 1.2, 3, GLASS, 0, 3); return g; },
+    barge() { const g = new Geo(); g.hull(5.2, 38, -0.8, 0.9, 3, WHITE1, 1, [0.3, 0.32, 0.3]); g.box(0, 0.9, 1.5, 4.4, 0.45, 25, [0.36, 0.3, 0.24], 0); g.box(0, 0.9, -15, 4.2, 2.2, 6, WHITE1, 2); g.box(0, 2.1, -15, 4.24, 0.8, 5.4, GLASS, 0, 3); for (let i = 0; i < 5; i++) g.box(1.5 - i * 0.8, 1.35, 10, 0.5, 0.4, 0.5, [0.2, 0.55, 0.25], 0); return g; },
+    ferry() { const g = new Geo(); g.hull(13, 58, -1.4, 2.0, 12, WHITE1, 1, [0.42, 0.42, 0.44]); g.box(0, 2.0, -3, 12, 2.6, 38, WHITE1, 1, 0, 0.02, 0.03); for (const sx of [-1, 1]) g.box(sx * 6.0, 2.8, -3, 0.06, 1.2, 34, GLASS, 0, 3); g.box(0, 4.6, -3, 10, 2.4, 28, W_, 0, 0, 0.04); for (const sx of [-1, 1]) g.box(sx * 4.97, 5.3, -3, 0.06, 1.0, 25, GLASS, 0, 3); g.box(0, 7.0, 7.5, 8, 1.8, 4, W_, 0); g.box(0, 7.6, 9.55, 7.6, 0.9, 0.06, GLASS, 0, 3); g.tubeY(0, -9, 7.0, 11.0, 1.3, 1.1, 10, WHITE1, 2); g.box(0, 10.3, -9, 2.3, 0.6, 2.3, DARK, 0); return g; },
+    taxi() { const g = new Geo(); g.hull(4, 13, -0.6, 0.9, 3, WHITE1, 1, [0.3, 0.3, 0.32]); g.box(0, 0.9, -1.4, 3.4, 1.6, 6.2, GLASS, 0, 3, 0.08, 0.06); g.box(0, 2.5, -1.4, 3.5, 0.15, 6.5, WHITE1, 2); return g; },
+    yacht() { const g = new Geo(); g.hull(6.5, 26, -0.8, 1.2, 9, WHITE1, 1, [0.6, 0.47, 0.33]); for (const sx of [-1, 1]) g.box(sx * 3.27, 0.3, -2.5, 0.06, 0.45, 14, GLASS, 0, 3); g.box(0, 1.2, -3, 5.2, 1.7, 14, WHITE1, 2, 0, 0.06, 0.08); g.box(0, 1.9, -3, 5.3, 0.6, 13, GLASS, 0, 3); g.box(0, 2.9, -4.5, 4.2, 1.3, 8, WHITE1, 2, 0, 0.1, 0.1); g.box(0, 3.4, -4.5, 4.25, 0.5, 7, GLASS, 0, 3); return g; },
+    speed() { const g = new Geo(); g.hull(2.6, 7.5, -0.4, 0.7, 2.6, WHITE1, 1, [0.55, 0.42, 0.3]); g.box(0, 0.7, 0.4, 2.0, 0.55, 0.15, GLASS, 0, 0, 0.15); g.box(0, 0.7, -1.4, 2.0, 0.35, 2.4, [0.85, 0.85, 0.82], 0); g.box(0, 0.4, -3.9, 0.6, 0.9, 0.6, DARK, 0); return g; },
+    abra() { const g = new Geo(); g.hull(2.8, 9, -0.5, 0.7, 2.2, WHITE1, 1, [0.55, 0.38, 0.22]); g.box(0, 0.7, -0.6, 2.0, 0.35, 5.6, [0.62, 0.45, 0.28], 0); for (const sx of [-1, 1]) for (const sz of [-3, -0.6, 1.8]) g.box(sx * 0.95, 0.7, sz, 0.08, 1.6, 0.08, [0.4, 0.28, 0.18], 0); g.box(0, 2.3, -0.6, 2.4, 0.12, 6.4, WHITE1, 2); return g; },
+    tanker() { const g = new Geo(); g.hull(24, 150, -6, 3.0, 24, WHITE1, 1, [0.35, 0.36, 0.33]); for (let i = 0; i < 8; i++) g.tubeZ(0, 3.6, -45 + i * 12, -38 + i * 12, 0.6, 0.6, 6, [0.75, 0.42, 0.2], 0); g.box(0, 3.0, 8, 1.6, 0.6, 96, [0.75, 0.42, 0.2], 0); g.box(0, 3, -64, 20, 14, 14, WHITE1, 2); g.box(0, 15, -60, 22, 2, 5, WHITE1, 2); for (const sx of [-1, 1]) for (let f = 0; f < 4; f++) g.box(sx * 10.03, 5 + f * 2.6, -64, 0.06, 1, 12, GLASS, 0, 3); g.tubeY(0, -68, 17, 24, 2.2, 2.0, 10, [0.15, 0.15, 0.16], 0); return g; },
   };
+
 
   /* человек высотой ~1,75 м; части: 1,2 — ноги, 3,4 — руки */
   function personGeo() {
@@ -414,13 +426,31 @@
   /* =====================================================================================
      Граф дорог: узлы на перекрёстках (общие точки линий), рёбра — куски дорог между узлами.
      ===================================================================================== */
-  function buildGraph(roads, world) {
+  /* числовой словарь на типизированных массивах (ключи ≥ 0): большая Map при росте перестраивается рывком 3–8 мс,
+     а этот размечен сразу на нужный объём */
+  function NumMap(cap) {
+    let n = 1024; while (n < cap * 2) n *= 2;
+    const KK = new Float64Array(n), V = new Int32Array(n), mask = n - 1;   // в KK — ключ + 1 (0 — пусто: без заливки массива)
+    const h = (k) => { const x = (k % 2147483647) | 0; return (Math.imul(x ^ (x >>> 15), 0x2c1b3c6d) >>> 0) & mask; };
+    const slot = (k1) => { let i = h(k1); for (;;) { const q = KK[i]; if (q === k1 || q === 0) return i; i = (i + 1) & mask; } };
+    return {
+      get(k) { const i = slot(k + 1); return KK[i] === k + 1 ? V[i] : undefined; },
+      set(k, v) { const i = slot(k + 1); KK[i] = k + 1; V[i] = v; },
+      add(k, v) { const i = slot(k + 1); if (KK[i] !== k + 1) { KK[i] = k + 1; V[i] = 0; } V[i] += v; },
+    };
+  }
+  /* граф дорог строится по кусочкам (генератор): Life.build раздаёт его очереди построек мира по ~2,5 мс за кадр */
+  function* buildGraph(roads, world) {
     const K = (x, z) => (Math.round(x) + 131072) * 262144 + (Math.round(z) + 131072);
-    const cnt = new Map();
+    let Y = 0, nPts = 0;
+    for (const r of roads) if (r.p) nPts += r.p.length >> 1;
+    const cnt = NumMap(nPts + 16);
+    yield;
     for (const r of roads) {
+      if ((++Y & 127) === 0) yield;
       const p = r.p; if (!p || p.length < 4) continue;
       const n = p.length >> 1;
-      for (let i = 0; i < n; i++) { const k = K(p[i * 2], p[i * 2 + 1]); cnt.set(k, (cnt.get(k) || 0) + (i === 0 || i === n - 1 ? 2 : 1)); }
+      for (let i = 0; i < n; i++) cnt.add(K(p[i * 2], p[i * 2 + 1]), i === 0 || i === n - 1 ? 2 : 1);
     }
     // мосты из data/<город>.js: высота настила считается так же, как в world.js (buildBridges)
     const bS = [], bGrid = new Map(), BG = 16;
@@ -430,11 +460,16 @@
     if (roads.some((r) => r.b) && !roads.every((r) => r.b)) {
       const have = new Set();
       const mark = (x, z) => have.add(Math.floor(x / 30) * 100003 + Math.floor(z / 30));
-      for (const br of bList) for (let i = 1; i < br.p.length; i++) {
-        const a = br.p[i - 1], b = br.p[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
-        for (let s = 0; s <= L; s += 15) { const t = L ? s / L : 0; mark(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t); }
+      for (const br of bList) {
+        if ((++Y & 31) === 0) yield;
+        for (let i = 1; i < br.p.length; i++) {
+          const a = br.p[i - 1], b = br.p[i], L = Math.hypot(b[0] - a[0], b[1] - a[1]);
+          for (let s = 0; s <= L; s += 15) { const t = L ? s / L : 0; mark(a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t); }
+        }
       }
+      yield;
       for (const rd of roads) {
+        if ((++Y & 1023) === 0) yield;
         const p = rd.p; if (!rd.b || !p || p.length < 4) continue;
         const pp = []; let L = 0;
         for (let i = 0; i < p.length; i += 2) { pp.push([p[i], p[i + 1]]); if (i) L += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]); }
@@ -448,6 +483,7 @@
       }
     }
     for (const br of bList) {
+      if ((++Y & 7) === 0) yield;
       const p = br.p; if (!p || p.length < 2 || br.rail) continue;
       let skip = false; try { skip = !!(plan && plan.skipBridge && plan.skipBridge(br)); } catch (e) { skip = false; }
       let L = 0; const acc = [0];
@@ -475,11 +511,12 @@
       return y; // null — моста в данных нет (короткий, нарисован на земле); −1 — мост заменён моделью знакового сооружения
     };
 
-    const nodeId = new Map(); const NX = [], NZ = [];
+    const nodeId = NumMap(nPts + 16); const NX = [], NZ = [];
     const node = (x, z) => { const k = K(x, z); let id = nodeId.get(k); if (id === undefined) { id = NX.length; nodeId.set(k, id); NX.push(x); NZ.push(z); } return id; };
     const P = [], S = [], H = [];
     const eA = [], eB = [], eOff = [], eN = [], eLen = [], eCls = [], eOne = [], eLan = [], eH = [], eBlk = [];
     for (const r of roads) {
+      if ((++Y & 7) === 0) yield;
       const p = r.p; if (!p || p.length < 4) continue;
       const n = p.length >> 1;
       let start = 0;
@@ -512,28 +549,37 @@
       }
     }
     const nE = eA.length, nN = NX.length;
+    yield;
+    function* typed(T, a) { const o = new T(a.length || 1); for (let i = 0; i < a.length; i++) { if ((i & 65535) === 65535) yield; o[i] = a[i]; } return o; }
     const G = {
-      nE, nN, P: new Float32Array(P), S: new Float32Array(S), H: new Float32Array(H.length ? H : [0]),
-      eA: new Int32Array(eA), eB: new Int32Array(eB), eOff: new Int32Array(eOff), eN: new Int32Array(eN), eLen: new Float32Array(eLen),
-      eCls: new Int8Array(eCls), eOne: new Int8Array(eOne), eLan: new Int8Array(eLan), eH: new Int32Array(eH),
-      eState: new Int8Array(nE), NX: new Float32Array(NX), NZ: new Float32Array(NZ),
+      nE, nN, P: yield* typed(Float32Array, P), S: yield* typed(Float32Array, S), H: yield* typed(Float32Array, H),
+      eA: yield* typed(Int32Array, eA), eB: yield* typed(Int32Array, eB), eOff: yield* typed(Int32Array, eOff), eN: yield* typed(Int32Array, eN), eLen: yield* typed(Float32Array, eLen),
+      eCls: yield* typed(Int8Array, eCls), eOne: yield* typed(Int8Array, eOne), eLan: yield* typed(Int8Array, eLan), eH: yield* typed(Int32Array, eH),
+      eState: new Int8Array(nE), NX: yield* typed(Float32Array, NX), NZ: yield* typed(Float32Array, NZ),
     };
     for (let e = 0; e < nE; e++) if (eBlk[e]) G.eState[e] = 2;
+    yield;
     // выходы из узлов (CSR): код = ребро*2 + (1, если против направления линии)
     const deg = new Int32Array(nN + 1), ends = new Int32Array(nN), minC = new Int8Array(nN).fill(9), c0n = new Int8Array(nN);
     for (let e = 0; e < nE; e++) {
+      if ((e & 4095) === 4095) yield;
       deg[G.eA[e]]++; if (!G.eOne[e]) deg[G.eB[e]]++;
       for (const v of [G.eA[e], G.eB[e]]) { ends[v]++; if (G.eCls[e] < minC[v]) minC[v] = G.eCls[e]; if (G.eCls[e] === 0) c0n[v] = 1; }
     }
+    yield;
     const outS = new Int32Array(nN + 1); for (let i = 0; i < nN; i++) outS[i + 1] = outS[i] + deg[i];
+    yield;
     const fill = outS.slice(0, nN), outL = new Int32Array(outS[nN]);
-    for (let e = 0; e < nE; e++) { outL[fill[G.eA[e]]++] = e * 2; if (!G.eOne[e]) outL[fill[G.eB[e]]++] = e * 2 + 1; }
+    for (let e = 0; e < nE; e++) { if ((e & 16383) === 16383) yield; outL[fill[G.eA[e]]++] = e * 2; if (!G.eOne[e]) outL[fill[G.eB[e]]++] = e * 2 + 1; }
+    yield;
     G.outS = outS; G.outL = outL; G.ends = ends;
     // светофоры: перекрёстки городских улиц (≥ 3 дорог, без магистралей); фазы общие для соседних узлов одного перекрёстка,
     // группа направлений — по главной дороге узла (её угол, приведённый к 0…180°)
     G.sig = new Int8Array(nN); G.sigOff = new Float32Array(nN); G.refX = new Float32Array(nN); G.refZ = new Float32Array(nN);
     const tmpBest = new Float32Array(nN).fill(1e9);
+    yield;
     for (let e = 0; e < nE; e++) {
+      if ((e & 1023) === 1023) yield;
       const o = G.eOff[e], n = G.eN[e];
       for (const [v, i0, i1] of [[G.eA[e], o, o + 1], [G.eB[e], o + n - 1, o + n - 2]]) {
         if (G.eCls[e] !== minC[v]) continue;
@@ -543,6 +589,7 @@
       }
     }
     for (let v = 0; v < nN; v++) {
+      if ((v & 8191) === 8191) yield;
       if (ends[v] >= 3 && !c0n[v] && minC[v] <= 2) {
         G.sig[v] = 1;
         const h = Math.sin(Math.floor(G.NX[v] / 90) * 12.9898 + Math.floor(G.NZ[v] / 90) * 78.233) * 43758.5453;
@@ -552,7 +599,9 @@
     // сетка рёбер для поиска рядом с камерой
     const CELL = 200, grid = new Map();
     const gk = (x, z) => Math.floor(x / CELL) * 100003 + Math.floor(z / CELL);
+    yield;
     for (let e = 0; e < nE; e++) {
+      if ((e & 255) === 255) yield;
       const o = G.eOff[e], n = G.eN[e]; let last = NaN;
       for (let j = 0; j < n; j++) {
         const x0 = G.P[(o + j) * 2], z0 = G.P[(o + j) * 2 + 1];
@@ -644,9 +693,25 @@
         roads.push({ p, c: br.w >= 16 ? 1 : 2, b: 1 });
       }
     }
-    let G = null;
-    try { G = roads.length ? buildGraph(roads, world) : null; } catch (e) { console.warn('Life: граф дорог', e); G = null; }
-    const tGraph = performance.now() - t0;
+    /* Тяжёлые части (граф дорог, аэропорты, опоры мостов) — генераторы; их шаги идут через очередь построек мира
+       (world.buildQueue: общий бюджет ~3 мс на кадр; при загрузке города она выполняется до показа) кусками ≤ 2,5 мс.
+       Пока часть не готова, её жители просто не появляются. Без очереди — всё сразу, как раньше. */
+    const stat = {};
+    const BQ = world.buildQueue && world.buildQueue.push ? world.buildQueue : null;
+    const jobs = [], stepMax = {}; let dead = false, jobMax = 0, jobN = 0, jobMs = 0;
+    let runGen = function (gen, prio, done, x, z) {
+      const step = () => {
+        if (dead) return;
+        const t = performance.now(); let r;
+        let d1 = 0;   // следующий шаг не начинаем, если с ним выйдем за 2,5 мс
+        try { do { const t1 = performance.now(); r = gen.next(); d1 = performance.now() - t1; if (d1 > (stepMax[prio] || 0)) stepMax[prio] = +d1.toFixed(2); } while (!r.done && performance.now() - t + d1 < 2.5); } catch (e) { console.warn('Life: постройка', e); r = { done: true, value: null }; }
+        const d = performance.now() - t; jobN++; jobMs += d; if (d > jobMax) jobMax = d;
+        if (r.done) { try { done(r.value); } catch (e) { console.warn('Life: постройка', e); } } else jobs.push(BQ.push(step, prio, x, z));
+      };
+      jobs.push(BQ.push(step, prio, x, z));
+    };
+    if (!BQ) runGen = (gen, prio, done) => { let r; try { do { r = gen.next(); } while (!r.done); } catch (e) { console.warn('Life: постройка', e); r = { value: null }; } done(r.value); };
+    let G = null, tGraph = 0;
 
     const lanesDir = (e) => { const l = G.eLan[e], c = G.eCls[e]; if (G.eOne[e]) return clamp(l || (c === 0 ? 3 : c === 1 ? 2 : 1), 1, 4); return clamp(l ? Math.round(l / 2) : (c <= 1 ? 2 : 1), 1, 4); };
     const median = (e) => (G.eCls[e] <= 1 ? 0.6 : 0.15);
@@ -724,16 +789,24 @@
     if (style.cab) carTypes.push('cab');
     if (style.deck) carTypes.push('deck');
     const CAR_I = {};
-    if (G) for (const t of carTypes) CAR_I[t] = makeInst(CAR_GEO[t](), t === 'bus' || t === 'deck' || t === 'truck' ? 120 : Q.high.cars, objMat);
+    if (roads.length) for (const t of carTypes) CAR_I[t] = makeInst(CAR_GEO[t](), t === 'bus' || t === 'deck' || t === 'truck' ? 120 : Q.high.cars, objMat);
     const beamGeo = new THREE.PlaneGeometry(1, 1); beamGeo.rotateX(-Math.PI / 2); beamGeo.translate(0, 0, 0.5);
     { const uv = beamGeo.attributes.uv, pos = beamGeo.attributes.position; for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) + 0.5, pos.getZ(i)); }
-    const BEAM = G ? makeInst(beamGeo, Q.high.cars, beamMat) : null;
+    const BEAM = roads.length ? makeInst(beamGeo, Q.high.cars, beamMat) : null;
     if (BEAM) BEAM.m.renderOrder = 5;
     const cars = [];
     const laneLists = new Map();
     const laneKey = (e, d, lane) => (e * 2 + (d < 0 ? 1 : 0)) * 8 + lane;
-    const nN = G ? G.nN : 1;
-    const nodeAppr = new Int32Array(nN).fill(-1), nodeUntil = new Float32Array(nN), nodeSince = new Float32Array(nN), nodeWait = new Float32Array(nN).fill(-99);
+    // массивы по узлам — когда граф готов (он строится заданиями очереди)
+    let nodeAppr = null, nodeUntil = null, nodeSince = null, nodeWait = null;
+    if (roads.length) {
+      const tg = performance.now();
+      runGen(buildGraph(roads, world), 1, (g) => {
+        const nN = g ? g.nN : 1;
+        nodeAppr = new Int32Array(nN).fill(-1); nodeUntil = new Float32Array(nN); nodeSince = new Float32Array(nN); nodeWait = new Float32Array(nN).fill(-99);
+        G = g; tGraph = performance.now() - tg; stat.graphMs = Math.round(tGraph); stat.edges = G ? G.nE : 0; stat.nodes = G ? G.nN : 0;
+      });
+    }
     function listAdd(c) { let l = laneLists.get(c.key); if (!l) laneLists.set(c.key, (l = [])); l.push(c); }
     function listDel(c) { const l = laneLists.get(c.key); if (!l) return; const i = l.indexOf(c); if (i >= 0) l.splice(i, 1); if (!l.length) laneLists.delete(c.key); }
     function carType(c) {
@@ -1065,42 +1138,527 @@
     const wakeGeo = new THREE.PlaneGeometry(1, 1); wakeGeo.rotateX(-Math.PI / 2); wakeGeo.translate(0, 0, -0.5);
     { const uv = wakeGeo.attributes.uv, pos = wakeGeo.attributes.position; for (let i = 0; i < uv.count; i++) uv.setXY(i, pos.getX(i) + 0.5, -pos.getZ(i)); }
     const WAKE = makeInst(wakeGeo, 48, wakeMat);
-    const WL = [];   // линии рек и паромов из данных
-    for (const w of extra.water || []) if (w && w.p && w.p.length >= 4 && w.k !== 'canal') {
-      let L = 0; for (let i = 2; i < w.p.length; i += 2) L += Math.hypot(w.p[i] - w.p[i - 2], w.p[i + 1] - w.p[i - 1]);
-      if (L > 300) WL.push({ p: w.p, k: w.k, L });
-    }
     const boats = [];
-    function clearAround(x, z, r) { if (!isW(x, z)) return false; for (let i = 0; i < 6; i++) { const a = i / 6 * TAU; if (!isW(x + Math.cos(a) * r, z + Math.sin(a) * r)) return false; } return true; }
-    function rayFree(x, z, hx, hz, L, step) { let d; for (d = step; d <= L; d += step) if (!isW(x + hx * d, z + hz * d)) return d - step; return L; }
+
+    /* Водные линии (реки, паромы, каналы) склеены в сеть по общим концам. Катер на линии идёт по ней, как вагон по рельсам:
+       нос и корма — точки линии, смещённые к правому (по ходу) берегу, поэтому корпус всегда развёрнут вдоль реки, плавно
+       проходит изгибы и не утыкается в берег. Ширину воды слева и справа от линии меряем по маске воды один раз на кусок,
+       когда он впервые понадобился. Где вода кончается (конец линии, причал, суша на карте) — катер тормозит, стоит
+       и разворачивается на месте. В открытой воде (гавань, пролив) остаются «свободные» катера с обходом берега лучами. */
+    /* Опоры мостов. world.js рисует опоры и устои от y = −1 (под водой) вверх; нижние рёбра их граней — контуры опор.
+       Берём их из геометрии мостов сразу (пока массивы вершин не ушли в видеокарту), а над водой раскладываем
+       по клеткам 1 м отдельным заданием очереди. Маршрут катера у моста сдвигается в середину свободного пролёта. */
+    // клетки 1 м в плитках 50×50 м (байт на клетку): без огромного Set, который при росте перестраивается рывком
+    const PIERC = new Map(), PCC = 50;
+    const pK = (i, j) => (i + 70000) * 140000 + (j + 70000);
+    const pierNear = (x, z) => PIERC.has(pK(Math.floor(x / PCC), Math.floor(z / PCC)));
+    const pierAt = (x, z) => {
+      const ti = Math.floor(x / PCC), tj = Math.floor(z / PCC), t = PIERC.get(pK(ti, tj)); if (!t) return false;
+      return t[Math.floor(z - tj * PCC) * PCC + Math.floor(x - ti * PCC)] === 1;
+    };
+    const pierPut = (x, z) => {
+      const ti = Math.floor(x / PCC), tj = Math.floor(z / PCC), k = pK(ti, tj);
+      let t = PIERC.get(k); if (!t) PIERC.set(k, (t = new Uint8Array(PCC * PCC)));
+      t[Math.min(PCC - 1, Math.floor(z - tj * PCC)) * PCC + Math.min(PCC - 1, Math.floor(x - ti * PCC))] = 1;
+    };
+    let pierCells = 0;
+    let pierReady = false;
+    const pierEdges = [], pierSrc = [];
+    try {
+      for (const o of scene.children) {
+        if (!o.isMesh || !o.geometry || o.geometry.index || !o.material || o.material.side !== THREE.DoubleSide) continue;
+        const ga = o.geometry.attributes;
+        if (!ga.aUV || !ga.aCol || !ga.position || !ga.position.array || !ga.normal || !ga.normal.array) continue;
+        if (o.position.lengthSq() > 0 || o.rotation.y || o.scale.x !== 1) continue;
+        pierSrc.push(ga.position.array, ga.normal.array);   // сами массивы: после загрузки в видеокарту мир обнуляет ссылки на них
+      }
+    } catch (e) { console.warn('Life: опоры мостов', e); }
+    function* buildPiers() {
+      const tp = performance.now(); let Y = 0;
+      for (let m = 0; m < pierSrc.length; m += 2) {
+        const P = pierSrc[m], N = pierSrc[m + 1];
+        for (let t3 = 0; t3 + 8 < P.length; t3 += 9) {
+          if ((++Y & 8191) === 0) yield;
+          const b0 = Math.abs(P[t3 + 1] + 1) < 1e-3, b1 = Math.abs(P[t3 + 4] + 1) < 1e-3, b2 = Math.abs(P[t3 + 7] + 1) < 1e-3;
+          if (b0 + b1 + b2 !== 2) continue;
+          const ia = b0 ? t3 : t3 + 3, ib = b2 ? t3 + 6 : t3 + 3;
+          pierEdges.push(P[ia], P[ia + 2], P[ib], P[ib + 2], N[ia], N[ia + 2]);
+        }
+      }
+      pierSrc.length = 0;
+      for (let e = 0; e < pierEdges.length; e += 6) {
+        if ((++Y & 3) === 0) yield;
+        const xa = pierEdges[e], za = pierEdges[e + 1], xb = pierEdges[e + 2], zb = pierEdges[e + 3], nl = Math.hypot(pierEdges[e + 4], pierEdges[e + 5]) || 1;
+        const ix = -pierEdges[e + 4] / nl, iz = -pierEdges[e + 5] / nl;   // внутрь опоры
+        const L = Math.hypot(xb - xa, zb - za), n = Math.max(1, Math.ceil(L / 0.5));
+        for (let k = 0; k <= n; k++) {
+          if ((k & 127) === 127) yield;
+          const x = xa + (xb - xa) * k / n, z = za + (zb - za) * k / n;
+          if (!isW(x, z) && !isW(x + ix * 2, z + iz * 2)) continue;
+          for (let d = 0; d <= 2.5; d += 0.7) {
+            pierPut(x + ix * d, z + iz * d); pierCells++;
+          }
+        }
+      }
+      stat.pierMs = Math.round(performance.now() - tp);
+    }
+    const WS = [], WNODE = new Map(), WSTEP = 15;
+    const REACH = [3, 6, 9, 12, 16, 20, 25, 30, 36, 42, 50, 60, 70, 80, 95, 110, 130, 150];
+    {
+      const seen = new Set();
+      const nodeAt = (x, z) => {
+        const gx = Math.round(x / 8), gz = Math.round(z / 8);
+        for (let i = -1; i <= 1; i++) for (let j = -1; j <= 1; j++) { const l = WNODE.get((gx + i) * 65536 + gz + j); if (l) for (const n of l) if (Math.abs(n.x - x) < 6 && Math.abs(n.z - z) < 6) return n; }
+        const n = { x, z, s: [] }, key = gx * 65536 + gz, l = WNODE.get(key); if (l) l.push(n); else WNODE.set(key, [n]);
+        return n;
+      };
+      for (const w of extra.water || []) {
+        if (!w || !w.p || w.p.length < 4) continue;
+        const p = w.p, m = p.length;
+        const k1 = p[0] + ',' + p[1] + ',' + p[m - 2] + ',' + p[m - 1] + ',' + m, k2 = p[m - 2] + ',' + p[m - 1] + ',' + p[0] + ',' + p[1] + ',' + m;
+        if (seen.has(k1) || seen.has(k2)) continue; // паромные линии в данных повторяются
+        seen.add(k1);
+        let L = 0, x0 = p[0], z0 = p[1], x1 = p[0], z1 = p[1];
+        for (let i = 2; i < m; i += 2) { L += Math.hypot(p[i] - p[i - 2], p[i + 1] - p[i - 1]); x0 = Math.min(x0, p[i]); x1 = Math.max(x1, p[i]); z0 = Math.min(z0, p[i + 1]); z1 = Math.max(z1, p[i + 1]); }
+        if (L < 4) continue;
+        const sg = { p, k: w.k, L, bb: [x0, z0, x1, z1], A: nodeAt(p[0], p[1]), B: nodeAt(p[m - 2], p[m - 1]), r: null };
+        sg.A.s.push(sg); sg.B.s.push(sg); WS.push(sg);
+      }
+    }
+    // сначала опоры мостов, затем профили всех линий воды — по заданию на линию, ближние к камере раньше
+    let profN = 0;
+    function startProfiles() {
+      for (const sg of WS) {
+        if (sg.r) continue;
+        runGen(wprofGen(sg), 2, () => { profN++; }, (sg.bb[0] + sg.bb[2]) / 2, (sg.bb[1] + sg.bb[3]) / 2);
+      }
+    }
+    if (pierSrc.length) runGen(buildPiers(), 3, () => { pierReady = true; stat.piers = pierCells; stat.pierTiles = PIERC.size; pierEdges.length = 0; startProfiles(); });
+    else { pierReady = true; startProfiles(); }
+    // открытая вода (море, широкий пролив): шесть проб вместо восемнадцати — профиль длинной паромной линии не даёт рывка кадра
+    const REACH_FAST = [6, 16, 36, 75, 110, 150];
+    function reach(x, z, nx, nz) {
+      let open = true; for (const st of REACH_FAST) if (!isW(x + nx * st, z + nz * st)) { open = false; break; }
+      if (open) return 150;
+      let d = 0; for (const st of REACH) { if (!isW(x + nx * st, z + nz * st)) return d; d = st; } return d;
+    }
+    /* разрез куска через ~15 м: точки, касательные, вода слева/справа (−1 — точка на суше) */
+    function wprof(sg) {   // сразу целиком (запасной путь); обычно профили считают задания очереди — ближние к камере раньше
+      if (sg.r) return sg.r;
+      const g = wprofGen(sg); let r; do { r = g.next(); } while (!r.done);
+      return sg.r;
+    }
+    function* wprofGen(sg) {
+      if (sg.r) return sg.r;
+      const p = sg.p, m = p.length, n = Math.max(2, Math.ceil(sg.L / WSTEP) + 1), ds = sg.L / (n - 1);
+      const X = new Float32Array(n), Z = new Float32Array(n), TX = new Float32Array(n), TZ = new Float32Array(n), CL = new Float32Array(n), CR = new Float32Array(n);
+      let k = 0, acc = 0, sl = Math.hypot(p[2] - p[0], p[3] - p[1]);
+      for (let i = 0; i < n; i++) {
+        const s = i * ds;
+        while (k < m - 4 && acc + sl < s) { acc += sl; k += 2; sl = Math.hypot(p[k + 2] - p[k], p[k + 3] - p[k + 1]); }
+        const t = clamp((s - acc) / (sl || 1e-3), 0, 1);
+        X[i] = p[k] + (p[k + 2] - p[k]) * t; Z[i] = p[k + 1] + (p[k + 3] - p[k + 1]) * t;
+      }
+      for (let i = 0; i < n; i++) {
+        if ((i & 31) === 31) yield;
+        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1);
+        let tx = X[b] - X[a], tz = Z[b] - Z[a]; const l = Math.hypot(tx, tz) || 1; tx /= l; tz /= l;
+        TX[i] = tx; TZ[i] = tz;
+        if (!isW(X[i], Z[i])) { CL[i] = CR[i] = -1; continue; }
+        CR[i] = reach(X[i], Z[i], -tz, tx); CL[i] = reach(X[i], Z[i], tz, -tx);   // право по ходу = (−tz, tx)
+      }
+      const NB = new Int8Array(n);   // 1 — пролёт моста: проходят по одному, запас по бортам меньше
+      if (PIERC.size) yield* pierFix(n, X, Z, TX, TZ, CL, CR, NB);
+      return (sg.r = { n, ds, X, Z, TX, TZ, CL, CR, NB });
+    }
+    /* Мост поперёк линии. Точки линии, у которых в полосе ±9 м вдоль хода есть опоры, собираем в группы (одна группа —
+       один мост). Для группы — одна общая поперечная разметка (по средней точке, клетки 1 м, линии через 3 м вдоль хода
+       на всю длину группы): свободные пролёты между опорами и берегами. Берём ближайший к оси пролёт шириной от 30 м
+       (или самый широкий, если таких нет) и ставим точки группы и по 2 соседние с каждой стороны на прямую через его
+       середину; дальше 90 м — плавный спад сдвига. Ширина воды у точек группы — половины пролёта. */
+    const PLINE = [-9, -6, -3, 0, 3, 6, 9];
+    const PASS = [];   // выбранные пролёты (точки в мире): у кусков линии, сходящихся у моста, — один и тот же пролёт
+    function* pierFix(n, X, Z, TX, TZ, CL, CR, NB) {
+      const hitA = new Int8Array(n);
+      let any = false;
+      for (let i = 0; i < n; i++) {
+        if ((i & 15) === 15) yield;
+        if (CL[i] < 0) continue;
+        const nx = -TZ[i], nz = TX[i];
+        let near = false;
+        for (let u = -CL[i] - 12; u <= CR[i] + 12 && !near; u += 20) for (let a = -12; a <= 12; a += 12) if (pierNear(X[i] + nx * u + TX[i] * a, Z[i] + nz * u + TZ[i] * a)) { near = true; break; }
+        if (!near) continue;
+        let hit = false;
+        for (let u = Math.floor(-CL[i]); u <= CR[i] && !hit; u++) for (const a of PLINE) if (pierAt(X[i] + nx * u + TX[i] * a, Z[i] + nz * u + TZ[i] * a)) { hit = true; break; }
+        if (hit) { hitA[i] = 1; any = true; }
+      }
+      if (!any) return;
+      yield;
+      const OX = Float32Array.from(X), OZ = Float32Array.from(Z), grp = new Int8Array(n), moved = new Int8Array(n), PL = 1, RAMP = 5;
+      const GL = new Float32Array(n), GR = new Float32Array(n);
+      // группы: точки с опорами подряд (допускается одна точка без опор внутри) — один мост
+      const groups = [];
+      for (let i0 = 0; i0 < n; i0++) {
+        if (!hitA[i0]) continue;
+        let i1 = i0; while (i1 + 1 < n && (hitA[i1 + 1] || (i1 + 2 < n && hitA[i1 + 2]))) i1 += hitA[i1 + 1] ? 1 : 2;
+        groups.push({ i0, i1, jA: Math.max(0, i0 - PL), jB: Math.min(n - 1, i1 + PL), c: 0, ok: false }); i0 = i1;
+      }
+      const rampOf = (c) => Math.abs(c) < 3 ? 2 : Math.max(RAMP, Math.min(24, Math.ceil(Math.abs(c) / 10)));
+      // точка плато группы g со сдвигом c: прямая через середину пролёта вдоль хода в средней точке группы
+      const lineAt = (g, c, j) => [g.cx + g.tx * (j - g.m) * WSTEP + g.nx * c, g.cz + g.tz * (j - g.m) * WSTEP + g.nz * c];
+      // сдвиг (вектор) на краю плато группы: e — индекс края
+      const dispAt = (g, c, e) => { const q = lineAt(g, c, e); return [q[0] - OX[e], q[1] - OZ[e]]; };
+      // переход между краем плато e0 (сдвиг d0) и e1 (сдвиг d1) — косинусная кривая; проверка/запись
+      const blend = (e0, d0, e1, d1, write) => {
+        const K = e1 - e0;
+        if (K > 1 && Math.hypot(d1[0] - d0[0], d1[1] - d0[1]) / (K * WSTEP) > 0.5) return false;   // круче ~27° — нельзя
+        for (let j = e0 + 1; j < e1; j++) {
+          const w = 0.5 * (1 - Math.cos(Math.PI * (j - e0) / K)), ddx = d0[0] + (d1[0] - d0[0]) * w, ddz = d0[1] + (d1[1] - d0[1]) * w;
+          if (j <= 0 || j >= n - 1) { if (Math.hypot(ddx, ddz) > 3) return false; continue; }   // концы куска — на месте
+          const x = OX[j] + ddx, z = OZ[j] + ddz;
+          if (!write) { if (!isW(x, z)) return false; continue; }
+          if (grp[j]) continue;
+          X[j] = x; Z[j] = z; moved[j] = 1;
+        }
+        return true;
+      };
+      let prev = null;
+      for (let gi = 0; gi < groups.length; gi++) {
+        const g = groups[gi], i0 = g.i0, i1 = g.i1;
+        const m = (i0 + i1) >> 1, cx = OX[m], cz = OZ[m], tx = TX[m], tz = TZ[m], nx = -tz, nz = tx;
+        Object.assign(g, { m, cx, cz, tx, tz, nx, nz });
+        let cl = 0, cr = 0; for (let j = i0; j <= i1; j++) { cl = Math.max(cl, CL[j]); cr = Math.max(cr, CR[j]); }
+        const a0 = (i0 - m) * WSTEP - 12, a1 = (i1 - m) * WSTEP + 12, gaps = [];
+        let ra = null;
+        for (let u = Math.floor(-cl); u <= Math.ceil(cr) + 1; u++) {
+          let free = u <= cr && isW(cx + nx * u, cz + nz * u);
+          if (free) for (let a = a0; a <= a1; a += 3) if (pierAt(cx + nx * u + tx * a, cz + nz * u + tz * a)) { free = false; break; }
+          if (free) { if (ra === null) ra = u; } else if (ra !== null) { gaps.push([ra, u - 1]); ra = null; }
+        }
+        yield;
+        // пролёт: сначала широкие (от 14 до 30 м), потом любые от 10 м; среди них — ближе к оси
+        let widest = 0;
+        for (const q of gaps) widest = Math.max(widest, q[1] - q[0]);
+        const need = Math.max(14, Math.min(30, widest));
+        const cand = gaps.filter((q) => q[1] - q[0] >= 6).sort((q, h) => ((h[1] - h[0] >= need) - (q[1] - q[0] >= need)) || Math.abs(q[0] + q[1]) - Math.abs(h[0] + h[1]));
+        for (const q of PASS) {   // этот мост уже проходит другой кусок линии — тот же пролёт
+          const dx = q[0] - cx, dz = q[1] - cz, a = dx * tx + dz * tz, u = dx * nx + dz * nz;
+          if (a < a0 - 30 || a > a1 + 30) continue;
+          const k = cand.findIndex((h) => u >= h[0] && u <= h[1]);
+          if (k > 0) cand.unshift(cand.splice(k, 1)[0]);
+          if (k >= 0) break;
+        }
+        // проверка: плато по воде; концы куска (узлы, общие с соседними кусками) не сдвигаются больше 3 м;
+        // переход от предыдущего моста (если он близко) или спад к оси — не круче ~27° и по воде
+        const check = (c) => {
+          for (let j = g.jA; j <= g.jB; j++) {
+            const q = lineAt(g, c, j);
+            if (!isW(q[0], q[1])) return false;
+            if ((j === 0 || j === n - 1) && Math.abs(c) > 3) return false;
+          }
+          const r = rampOf(c), dA = dispAt(g, c, g.jA), dB = dispAt(g, c, g.jB);
+          if (prev && g.jA - prev.jB <= rampOf(prev.c) + r) { if (!blend(prev.jB, dispAt(prev, prev.c, prev.jB), g.jA, dA, false)) return false; }
+          else if (g.jA > 0 && !blend(Math.max(-1, g.jA - r - 1), [0, 0], g.jA, dA, false)) return false;
+          if (g.jB < n - 1 && !blend(g.jB, dB, Math.min(n, g.jB + r + 1), [0, 0], false)) return false;
+          return true;
+        };
+        let best = null;
+        for (const q of cand) if (check((q[0] + q[1]) / 2)) { best = q; break; }
+        if (!best) {   // прохода нет — катера разворачиваются перед мостом
+          stat.brBlock = (stat.brBlock || 0) + 1;
+          for (let j = i0; j <= i1; j++) { CL[j] = CR[j] = -1; grp[j] = 1; }
+          continue;
+        }
+        stat.brPass = (stat.brPass || 0) + 1;
+        g.c = (best[0] + best[1]) / 2; g.ok = true; g.gl = g.c - best[0]; g.gr = best[1] - g.c;
+        PASS.push([cx + nx * g.c, cz + nz * g.c]);
+        prev = g;
+      }
+      yield;
+      // запись: плато, переходы между близкими мостами, спады к оси
+      const okG = groups.filter((g) => g.ok);
+      for (const g of okG) for (let j = g.jA; j <= g.jB; j++) {
+        const q = lineAt(g, g.c, j); X[j] = q[0]; Z[j] = q[1]; grp[j] = 1; moved[j] = 1;
+        if (j >= g.i0 && j <= g.i1) { GL[j] = g.gl; GR[j] = g.gr; NB[j] = 1; } else GL[j] = GR[j] = 0;
+      }
+      for (let k = 0; k < okG.length; k++) {
+        const g = okG[k], r = rampOf(g.c), pg = okG[k - 1], ng = okG[k + 1];
+        if (pg && g.jA - pg.jB <= rampOf(pg.c) + r) blend(pg.jB, dispAt(pg, pg.c, pg.jB), g.jA, dispAt(g, g.c, g.jA), true);
+        else if (g.jA > 0) blend(Math.max(-1, g.jA - r - 1), [0, 0], g.jA, dispAt(g, g.c, g.jA), true);
+        if (!(ng && ng.jA - g.jB <= rampOf(ng.c) + r) && g.jB < n - 1) blend(g.jB, dispAt(g, g.c, g.jB), Math.min(n, g.jB + r + 1), [0, 0], true);
+      }
+      yield;
+      for (let i = 0; i < n; i++) {
+        const a = Math.max(0, i - 1), b = Math.min(n - 1, i + 1);
+        let tx = X[b] - X[a], tz = Z[b] - Z[a]; const l = Math.hypot(tx, tz) || 1; TX[i] = tx / l; TZ[i] = tz / l;
+      }
+      for (let j = 0; j < n; j++) {
+        if ((j & 31) === 31) yield;
+        if (grp[j] && (GL[j] || GR[j] || CL[j] === -1)) { if (GL[j] || GR[j]) { CL[j] = GL[j]; CR[j] = GR[j]; } continue; }
+        if (!moved[j]) continue;
+        if (!isW(X[j], Z[j])) { CL[j] = CR[j] = -1; continue; }
+        CR[j] = reach(X[j], Z[j], -TZ[j], TX[j]); CL[j] = reach(X[j], Z[j], TZ[j], -TX[j]);
+      }
+      // страховка: у каждой точки рядом с опорами ширина воды слева/справа — до ближайшей опоры (полоса ±7,5 м вдоль хода);
+      // опора на самой линии делает место непроходимым — катер развернётся перед ним
+      for (let j = 0; j < n; j++) {
+        if ((j & 7) === 7) yield;
+        if (CL[j] < 0) continue;
+        const x = X[j], z = Z[j], tx = TX[j], tz = TZ[j], nx = -tz, nz = tx;
+        let near = false;
+        for (let u = -Math.min(CL[j], 60); u <= Math.min(CR[j], 60) && !near; u += 20) if (pierNear(x + nx * u, z + nz * u) || pierNear(x + nx * u + tx * 7.5, z + nz * u + tz * 7.5) || pierNear(x + nx * u - tx * 7.5, z + nz * u - tz * 7.5)) near = true;
+        if (!near) continue;
+        for (const sd of [1, -1]) {
+          const lim = Math.min(sd > 0 ? CR[j] : CL[j], 60);
+          let c = lim;
+          for (let u = 0; u <= lim && c === lim; u++) for (let a = -7.5; a <= 7.5; a += 2.5) if (pierAt(x + nx * u * sd + tx * a, z + nz * u * sd + tz * a)) { c = Math.max(0, u - 1); break; }
+          if (c < lim) { if (sd > 0) CR[j] = c; else CL[j] = c; }
+        }
+      }
+    }
+    /* маршрут катера: куски подряд в направлении хода */
+    const rNew = () => ({ X: [], Z: [], TX: [], TZ: [], CL: [], CR: [], NB: [], S: [], E: [], node: null, end: false, stop: Infinity, chk: 0 });
+    function rAppend(rt, sg, d) {
+      const r = wprof(sg), n = r.n, first = !rt.S.length, S0 = first ? 0 : rt.S[rt.S.length - 1];
+      for (let j = first ? 0 : 1; j < n; j++) {
+        const i = d > 0 ? j : n - 1 - j;
+        rt.X.push(r.X[i]); rt.Z.push(r.Z[i]); rt.TX.push(r.TX[i] * d); rt.TZ.push(r.TZ[i] * d);
+        rt.CL.push(d > 0 ? r.CL[i] : r.CR[i]); rt.CR.push(d > 0 ? r.CR[i] : r.CL[i]); rt.NB.push(r.NB[i]); rt.S.push(S0 + j * r.ds);
+      }
+      rt.E.push({ sg, d });
+      rt.node = d > 0 ? sg.B : sg.A;
+    }
+    // в пролёте моста (nb) катер идёт по середине и по одному — хватает 1,5 м по бортам
+    const passable = (cl, cr, wid, nb) => cl >= 0 && cl + cr >= wid + (nb ? 3 : 8);
+    /* продлить маршрут: в узле — кусок, идущий дальше прямее всех (тот же вид линии лучше), с водой в начале */
+    function rExtend(rt, wid) {
+      if (rt.end || rt.stop < Infinity) return false;
+      const last = rt.E[rt.E.length - 1].sg, v = rt.node, n = rt.X.length, ix = rt.TX[n - 1], iz = rt.TZ[n - 1];
+      let best = null, bw = -1e9, wait = false;
+      for (const sg of v.s) {
+        if (sg === last || sg.A === sg.B) continue;
+        if (sg.k === 'canal' && wid > 4.1) continue;
+        if (!sg.r) { wait = true; continue; }   // профиль ещё не готов — продлим позже
+        const d = sg.A === v ? 1 : -1, r = sg.r;
+        const i1 = d > 0 ? Math.min(1, r.n - 1) : Math.max(0, r.n - 2);
+        const dot = ix * r.TX[i1] * d + iz * r.TZ[i1] * d;
+        if (dot < -0.3) continue;
+        let ok = true;
+        for (let j = 1; j <= Math.min(3, r.n - 1) && ok; j++) { const i = d > 0 ? j : r.n - 1 - j; if (!passable(r.CL[i], r.CR[i], wid, r.NB[i])) ok = false; }
+        if (!ok) continue;
+        const sc = dot * 2 + (sg.k === last.k ? 1 : 0) + R() * 0.8;
+        if (sc > bw) { bw = sc; best = [sg, d]; }
+      }
+      if (wait) return false;
+      if (!best) { rt.end = true; return false; }
+      rAppend(rt, best[0], best[1]);
+      return true;
+    }
+    /* развернуть маршрут: обратно по тем же кускам */
+    function rReverse(rt) {
+      const n = rt.S.length, T = rt.S[n - 1], o = rNew();
+      for (let j = n - 1; j >= 0; j--) { o.X.push(rt.X[j]); o.Z.push(rt.Z[j]); o.TX.push(-rt.TX[j]); o.TZ.push(-rt.TZ[j]); o.CL.push(rt.CR[j]); o.CR.push(rt.CL[j]); o.NB.push(rt.NB[j]); o.S.push(T - rt.S[j]); }
+      for (let j = rt.E.length - 1; j >= 0; j--) o.E.push({ sg: rt.E[j].sg, d: -rt.E[j].d });
+      const e0 = rt.E[0]; o.node = e0.d > 0 ? e0.sg.A : e0.sg.B;
+      return o;
+    }
+    /* точка маршрута на дуге s */
+    const RP = { x: 0, z: 0, tx: 0, tz: 1, cl: 0, cr: 0, i: 0 };
+    function rAt(rt, s, hint) {
+      const S = rt.S, n = S.length;
+      let i = clamp(hint | 0, 0, n - 2);
+      while (i < n - 2 && S[i + 1] < s) i++;
+      while (i > 0 && S[i] > s) i--;
+      const t = clamp((s - S[i]) / (S[i + 1] - S[i] || 1), 0, 1);
+      RP.x = rt.X[i] + (rt.X[i + 1] - rt.X[i]) * t; RP.z = rt.Z[i] + (rt.Z[i + 1] - rt.Z[i]) * t;
+      let tx = rt.TX[i] + (rt.TX[i + 1] - rt.TX[i]) * t, tz = rt.TZ[i] + (rt.TZ[i + 1] - rt.TZ[i]) * t; const l = Math.hypot(tx, tz) || 1;
+      RP.tx = tx / l; RP.tz = tz / l;
+      RP.cl = Math.min(rt.CL[i], rt.CL[i + 1]); RP.cr = Math.min(rt.CR[i], rt.CR[i + 1]); RP.i = i;
+      return RP;
+    }
+    /* смещение от линии: правая половина воды, с запасом до берега */
+    function boatOff(b, cl, cr) {
+      const need = b.wid / 2 + 4;
+      if (cl < 0 || cl + cr < 2 * need) return cl < 0 ? b.off : (cr - cl) / 2;
+      const mid = clamp((cr - cl) / 2, -40, 40), half = Math.min((cl + cr) / 2, 60);
+      return clamp(mid + half * b.lf * (b.give ? 1.5 : 1), -cl + need, cr - need);
+    }
+    /* коридор для смещения: под корпусом (жёстко) и на 150 м вперёд (цель) */
+    function boatWin(b) {
+      const rt = b.rt, S = rt.S, n = S.length, hw = b.wid / 2 + 1.5;
+      let lo = -1e9, hi = 1e9, flo = -1e9, fhi = 1e9, cl = 1e9, cr = 1e9;
+      let i = clamp(b.ri, 0, n - 1); while (i > 0 && S[i] > b.s - b.len / 2) i--;
+      for (; i < n && S[i] < b.s + b.len / 2 + 150; i++) {
+        const l = rt.CL[i], r = rt.CR[i]; if (l < 0) continue;
+        if (S[i] <= b.s + b.len / 2 + 15) { lo = Math.max(lo, -l + hw); hi = Math.min(hi, r - hw); }
+        flo = Math.max(flo, -l + hw + 2.5); fhi = Math.min(fhi, r - hw - 2.5); cl = Math.min(cl, l); cr = Math.min(cr, r);
+      }
+      if (lo > hi) { const m = (lo + hi) / 2; lo = hi = m; }
+      b.lo = lo; b.hi = hi;
+      let t = boatOff(b, cl > 1e8 ? 0 : cl, cr > 1e8 ? 0 : cr);
+      if (flo <= fhi) t = clamp(t, flo, fhi);
+      b.offW = clamp(t, lo, hi);
+    }
+    function clearAround(x, z, r) { if (!isW(x, z)) return false; for (let i = 0; i < 8; i++) { const a = i / 8 * TAU; if (!isW(x + Math.cos(a) * r, z + Math.sin(a) * r)) return false; } return true; }
+    function rayFree(x, z, hx, hz, L, step) {
+      let d; for (d = step; d <= L; d += step) {
+        const px = x + hx * d, pz = z + hz * d;
+        if (!isW(px, pz)) return d - step;
+        if (PIERC.size && pierNear(px, pz)) for (let e = d - step + 1; e <= d; e++) if (pierAt(x + hx * e, z + hz * e)) return Math.max(0, e - 3);
+      }
+      return L;
+    }
+    const wetB = (x, z) => isW(x, z) && !(PIERC.size && pierNear(x, z) && pierAt(x, z));
+    // корпус (борта и оконечности) не задевает опор моста; проверка только рядом с опорами
+    function hullClear(x, z, hx, hz, len, wid) {
+      if (!PIERC.size) return true;
+      const h = len / 2;
+      if (!pierNear(x, z) && !pierNear(x + hx * h, z + hz * h) && !pierNear(x - hx * h, z - hz * h)) return true;
+      const px = -hz, pz = hx;
+      const st = len / Math.max(4, Math.ceil(len / 1.5)), e = wid / 2 + 0.6;
+      for (let u = -h - 0.6; u <= h + 0.61; u += st) for (const w of [-e, 0, e]) if (pierAt(x + hx * u + px * w, z + hz * u + pz * w)) return false;
+      return true;
+    }
+    let boatSeq = 0;
     function spawnBoat(cx, cz, rad, cam, fwd, initial) {
       const kind = pickW(boatKinds, 1);
-      const dim = BOAT_DIM[kind[0]];
-      for (let tries = 0; tries < 14; tries++) {
-        let x, z, hx, hz, line = null, li = 0;
-        if (WL.length && R() < 0.55) { // на линии реки или парома
-          const cand = []; for (const w of WL) { const p = w.p; for (let i = 0; i < p.length; i += 8) if (Math.hypot(p[i] - cx, p[i + 1] - cz) < rad) { cand.push([w, i]); break; } }
-          if (!cand.length) continue;
-          const [w, i0] = cand[(R() * cand.length) | 0];
-          li = clamp(i0 + 2 * Math.floor(R() * 20), 0, w.p.length - 4) & ~1;
-          x = w.p[li]; z = w.p[li + 1]; const dx = w.p[li + 2] - x, dz = w.p[li + 3] - z, l = Math.hypot(dx, dz) || 1; hx = dx / l; hz = dz / l; line = w;
-        } else {
-          const a = R() * TAU, r = rad * Math.sqrt(R()); x = cx + Math.cos(a) * r; z = cz + Math.sin(a) * r;
-          const b = R() * TAU; hx = Math.cos(b); hz = Math.sin(b);
-          // катера держатся у берега (в открытом море их всё равно не видно)
-          let shore = false; for (let k = 0; k < 8 && !shore; k++) { const q = k / 8 * TAU; if (!isW(x + Math.cos(q) * 300, z + Math.sin(q) * 300)) shore = true; }
+      const dim = BOAT_DIM[kind[0]], len = dim[0], wid = dim[1];
+      const vmax = dim[2] * (0.8 + R() * 0.3);
+      const bt = { id: ++boatSeq, kind: kind[0], c1: kind[2], c2: kind[3], len, wid, v: vmax * 0.7, vmax, x: 0, z: 0, hx: 0, hz: 1, rt: null, s: 0, ri: 0, off: 0, offT: 0, offW: 0, lo: -1e9, hi: 1e9, u: 0, lf: 0.35 + R() * 0.35, give: 0, lim: vmax, mode: 0, t: 0, think: R() * 0.3, turn: 0, stuck: 0, slow: false, ph: R() * 10 };
+      for (let tries = 0; tries < 10; tries++) {
+        if (WS.length && kind[0] !== 'tanker' && R() < 0.85) { // на линии реки, парома или канала
+          const sg = WS[(R() * WS.length) | 0], bb = sg.bb;
+          if (bb[2] < cx - rad || bb[0] > cx + rad || bb[3] < cz - rad || bb[1] > cz + rad) continue;
+          if (sg.k === 'canal' && wid > 4.1) continue;
+          if (!sg.r) continue;   // профиль ещё считается заданием очереди
+          const r = sg.r, i = (R() * r.n) | 0;
+          if (!passable(r.CL[i], r.CR[i], wid * 2 + 6)) continue;      // место для двух встречных
+          if (Math.hypot(r.X[i] - cx, r.Z[i] - cz) > rad) continue;
+          const d = R() < 0.5 ? 1 : -1, rt = rNew(); rAppend(rt, sg, d);
+          const s = d > 0 ? i * r.ds : (r.n - 1 - i) * r.ds;
+          if (s < len / 2 + 2) continue;
+          while (rt.S[rt.S.length - 1] - s < len + 120 && rExtend(rt, wid)) { /* продлеваем */ }
+          let ok = rt.S[rt.S.length - 1] - s >= len / 2 + 60;
+          for (let j = 0; j < rt.S.length && ok; j++) if (rt.S[j] > s - len / 2 && rt.S[j] < s + len + 60 && !passable(rt.CL[j], rt.CR[j], wid, rt.NB[j])) ok = false;
+          if (!ok) continue;
+          bt.rt = rt; bt.s = s; bt.ri = 0;
+          bt.ri = 0; boatWin(bt); bt.off = bt.offT = bt.offW; const P = rAt(rt, s, 0);
+          bt.x = P.x - P.tz * bt.off; bt.z = P.z + P.tx * bt.off; bt.hx = P.tx; bt.hz = P.tz;
+        } else { // открытая вода: гавань, пролив, залив
+          const a = R() * TAU, r = rad * Math.sqrt(R()), x = cx + Math.cos(a) * r, z = cz + Math.sin(a) * r;
+          if (!clearAround(x, z, Math.max(150, len * 1.5))) continue;
+          // катера держатся не дальше 600 м от берега (в открытом море их всё равно не видно)
+          let shore = false; for (let k = 0; k < 8 && !shore; k++) { const q = k / 8 * TAU; if (!isW(x + Math.cos(q) * 600, z + Math.sin(q) * 600)) shore = true; }
           if (!shore) continue;
+          const b2 = R() * TAU; bt.x = x; bt.z = z; bt.hx = Math.cos(b2); bt.hz = Math.sin(b2); bt.rt = null;
         }
-        if (!clearAround(x, z, dim[3] + dim[1])) continue;
-        if (!initial) { const vx = x - cam.x, vz = z - cam.z; if (Math.hypot(vx, vz, cam.y) < 700 && (vx * fwd.x + vz * fwd.z) > 0) continue; }
-        let ok = true; for (const o of boats) if (Math.hypot(o.x - x, o.z - z) < (o.len + dim[0]) * 0.8 + 20) { ok = false; break; }
+        if (!initial) { const vx = bt.x - cam.x, vz = bt.z - cam.z; if (Math.hypot(vx, vz, cam.y) < 700 && (vx * fwd.x + vz * fwd.z) > 0) continue; }
+        if (!hullClear(bt.x, bt.z, bt.hx, bt.hz, len, wid)) continue;   // не у опоры моста
+        let ok = true; for (const o of boats) if (Math.hypot(o.x - bt.x, o.z - bt.z) < (o.len + len) * 0.8 + 20) { ok = false; break; }
         if (!ok) continue;
-        const dirSign = line && R() < 0.5 ? -1 : 1;
-        const vmax = dim[2] * (0.8 + R() * 0.3);
-        boats.push({ kind: kind[0], c1: kind[2], c2: kind[3], len: dim[0], wid: dim[1], v: vmax, vmax, x, z, hx: hx * dirSign, hz: hz * dirSign, line, li, ld: dirSign, side: (R() < 0.5 ? 1 : -1) * (8 + R() * 25), think: R() * 0.3, turn: 0, stuck: 0, slow: false, ph: R() * 10 });
+        boats.push(bt);
         return true;
       }
       return false;
+    }
+    /* катер на линии */
+    function stepLine(b, dt) {
+      let rt = b.rt;
+      if (b.think <= 0) {
+        b.think = 0.25;
+        if (rt.S[rt.S.length - 1] - b.s < 600) rExtend(rt, b.wid);
+        // суша или узость впереди — там конец пути
+        if (rt.stop === Infinity) {
+          const n = rt.S.length; let j = Math.max(rt.chk, b.ri);
+          while (j < n && rt.S[j] < b.s + b.len / 2) j++;
+          for (; j < n; j++) if (!passable(rt.CL[j], rt.CR[j], b.wid, rt.NB[j])) { rt.stop = rt.S[j]; break; }
+          rt.chk = j;
+        }
+        // узость впереди (пролёт моста), где двоим не разойтись
+        let nS = Infinity;
+        { const n = rt.S.length; let j = b.ri; while (j < n && rt.S[j] < b.s - b.len / 2) j++; for (; j < n && rt.S[j] < b.s + 260; j++) if (rt.CL[j] >= 0 && rt.CL[j] + rt.CR[j] < b.wid * 2 + 12) { nS = rt.S[j]; break; } }
+        // кто впереди: попутный — держим дистанцию, встречный — прижимаемся к своему берегу; у узости ждёт тот, кто от неё дальше
+        b.lim = b.vmax; b.give = 0;
+        for (const o of boats) if (o !== b) {
+          const dx = o.x - b.x, dz = o.z - b.z, ahead = dx * b.hx + dz * b.hz;
+          if (ahead <= 0 || ahead > (nS < Infinity ? 320 : 170) + b.len) continue;
+          const lat = dx * -b.hz + dz * b.hx;
+          const same = o.hx * b.hx + o.hz * b.hz, gap = ahead - (b.len + o.len) / 2;
+          if (nS < Infinity && same < -0.3 && Math.abs(lat) < 90) {
+            const myD = nS - b.s, oD = ahead - myD;
+            if (myD > b.len / 2 && (myD > oD || (Math.abs(myD - oD) < 1 && b.id > o.id))) { const room = myD - b.len / 2 - 30; b.lim = Math.min(b.lim, room <= 0 ? 0 : room * 0.08); }
+          }
+          if (Math.abs(lat) > (b.wid + o.wid) / 2 + 8 || ahead > 170 + b.len) continue;
+          if (same > 0.3) b.lim = Math.min(b.lim, gap < 12 ? 0 : gap < 60 ? o.v * 0.8 : Math.max(o.v, b.vmax * 0.6));
+          else { b.give = 1; if (gap < 25) b.lim = Math.min(b.lim, 0.8); }
+        }
+        boatWin(b);
+      }
+      if (b.mode === 1) { b.v = 0; b.t -= dt; if (b.t <= 0) { b.mode = 2; b.t = 0; b.a0 = Math.atan2(b.hx, b.hz); b.sd = R() < 0.5 ? 1 : -1; } return; }
+      if (b.mode === 2) { // разворот на месте
+        b.t += dt; const T = 12 + b.len * 0.2, k = Math.min(1, b.t / T), a = b.a0 + b.sd * Math.PI * k * k * (3 - 2 * k);
+        b.hx = Math.sin(a); b.hz = Math.cos(a);
+        if (k >= 1) { const T2 = rt.S[rt.S.length - 1]; b.rt = rt = rReverse(rt); b.s = T2 - b.s; b.ri = 0; b.off = -b.off; b.offT = -b.offT; b.u = 0; b.mode = 0; b.v = 0; boatWin(b); }
+        return;
+      }
+      const final = rt.end || rt.stop < Infinity;
+      // конец известного пути — тоже стоп, пока путь не продлён; перед узостью (мостом) — с запасом на разворот
+      const endS = Math.min(rt.stop - (rt.stop < Infinity ? 22 : 0), rt.S[rt.S.length - 1]) - b.len / 2 - 8;
+      const rem = endS - b.s;
+      let vt = b.lim;
+      if (rem < 90) vt = Math.min(vt, Math.max(0, rem) * 0.06 + 0.15);
+      b.v += clamp(vt - b.v, -1.0 * dt, 0.5 * dt);
+      if (rem <= 0.5 && b.v < 0.6) { b.v = 0; if (final) { b.mode = 1; b.t = (b.kind === 'ferry' ? 15 : 6) + R() * 15; } return; }
+      b.s += b.v * dt;
+      // боковое смещение: цель — по воде чуть впереди
+      // цель сглажена, боковая скорость плавно набирается и не больше 0,16 от хода: катер не «крабит» и не виляет;
+      // в коридор (по ширине воды на всём корпусе и на 150 м вперёд) смещение зажато жёстко — корпус не вылезает на берег
+      b.offT += (b.offW - b.offT) * Math.min(1, dt * 0.6);
+      const uMax = Math.max(0.2, b.v * 0.16), uT = clamp((b.offT - b.off) * 0.15, -uMax, uMax);
+      b.u += (uT - b.u) * Math.min(1, dt * 0.8);
+      b.off = clamp(b.off + b.u * dt, b.lo, b.hi);
+      const yaw = clamp(b.u / Math.max(b.v, 0.6), -0.16, 0.16) * b.len / 2;
+      const half = b.len / 2;
+      const B1 = rAt(rt, b.s + half, b.ri), bx = B1.x - B1.tz * (b.off + yaw), bz = B1.z + B1.tx * (b.off + yaw);
+      const S1 = rAt(rt, Math.max(0, b.s - half), b.ri); b.ri = S1.i;
+      const sx = S1.x - S1.tz * (b.off - yaw), sz = S1.z + S1.tx * (b.off - yaw);
+      let hx = bx - sx, hz = bz - sz; const hl = Math.hypot(hx, hz);
+      if (hl > 0.5) { hx /= hl; hz /= hl; b.hx = hx; b.hz = hz; }
+      b.x = (bx + sx) / 2; b.z = (bz + sz) / 2;
+    }
+    /* свободный катер в открытой воде: лучи веером, обход берега и других судов */
+    function stepFree(b, dt) {
+      const blocked = !wetB(b.x + b.hx * b.len / 2, b.z + b.hz * b.len / 2) || !wetB(b.x + b.hx * (b.len / 2 + 3), b.z + b.hz * (b.len / 2 + 3));
+      if (b.think <= 0) {
+        b.think = 0.25;
+        const look = 40 + b.v * 10 + b.len;
+        let want = 0;
+        const angs = [0, -0.35, 0.35, -0.8, 0.8, -1.3, 1.3, -2.0, 2.0];
+        const free = angs.map((a) => { const c = Math.cos(a), s = Math.sin(a); return rayFree(b.x, b.z, b.hx * c - b.hz * s, b.hz * c + b.hx * s, look, 12); });
+        if (free[0] >= look * 0.95 && !blocked) { // открыто: держаться середины, иногда менять курс
+          const l = rayFree(b.x, b.z, b.hz, -b.hx, 240, 20), r = rayFree(b.x, b.z, -b.hz, b.hx, 240, 20);
+          want = clamp((r - l) / 480, -0.3, 0.3);
+          if (R() < 0.02) want += (R() - 0.5) * 0.8;
+          b.slow = false;
+        } else {
+          let bi = 0, bv = -1e9;
+          for (let k = 0; k < angs.length; k++) { const sc = free[k] - Math.abs(angs[k]) * 12; if (sc > bv) { bv = sc; bi = k; } }
+          want = angs[bi] === 0 ? 0 : clamp(angs[bi] * 1.2, -1, 1);
+          if (blocked || free[bi] < b.len * 0.6) want = Math.sign(angs[bi] || want || 1);   // упёрлись — разворот на месте
+          b.slow = free[0] < look * 0.5 || blocked;
+        }
+        if (!blocked) for (const o of boats) if (o !== b) { const dx = o.x - b.x, dz = o.z - b.z, d = Math.hypot(dx, dz); if (d < (b.len + o.len) * 0.9 + 30 && dx * b.hx + dz * b.hz > 0) { const side = dx * (-b.hz) + dz * b.hx; want += side > 0 ? -0.4 : 0.4; b.slow = true; } }
+        b.turn = clamp(want, -1, 1);
+      }
+      // поворот: angle > 0 — вправо (по часовой, если смотреть сверху)
+      const rate = (b.len > 50 ? 0.12 : b.len > 20 ? 0.22 : 0.45) * b.turn;
+      const c = Math.cos(rate * dt), s = Math.sin(rate * dt);
+      const hx = b.hx * c - b.hz * s, hz = b.hz * c + b.hx * s;
+      if (rate === 0 || hullClear(b.x, b.z, hx, hz, b.len, b.wid) || !hullClear(b.x, b.z, b.hx, b.hz, b.len, b.wid)) { b.hx = hx; b.hz = hz; }
+      const vt = blocked ? 0 : b.slow ? b.vmax * 0.45 : b.vmax;
+      b.v += clamp(vt - b.v, -1.5 * dt, 0.6 * dt);
+      const nx = b.x + b.hx * b.v * dt, nz = b.z + b.hz * b.v * dt;
+      if (!blocked && wetB(nx + b.hx * b.len / 2, nz + b.hz * b.len / 2) && hullClear(nx, nz, b.hx, b.hz, b.len, b.wid)) { b.x = nx; b.z = nz; b.stuck = Math.max(0, b.stuck - dt); } else { b.v = 0; b.stuck += dt; }
     }
     function updateBoats(dt, cx, cz, rad) {
       for (const t in BOAT_I) BOAT_I[t].n = 0;
@@ -1109,61 +1667,15 @@
       for (let i = boats.length - 1; i >= 0; i--) {
         const b = boats[i];
         b.think -= dt;
-        if (b.think <= 0) {
-          b.think = 0.25;
-          const look = 40 + b.v * 10 + b.len;
-          let want = 0;
-          if (b.line) { // держимся линии реки/парома, со смещением к «своему» берегу
-            const p = b.line.p; let best = 1e18, bi = b.li;
-            for (let j = Math.max(0, b.li - 8); j <= Math.min(p.length - 2, b.li + 8); j += 2) { const d = (p[j] - b.x) ** 2 + (p[j + 1] - b.z) ** 2; if (d < best) { best = d; bi = j; } }
-            b.li = bi;
-            if (best > 400 * 400) b.line = null; // сбились с линии — дальше сами по воде
-            else {
-              let j = bi, acc = 0;
-              while (acc < look && j + 2 * b.ld >= 0 && j + 2 * b.ld <= p.length - 2) { acc += Math.hypot(p[j + 2 * b.ld] - p[j], p[j + 2 * b.ld + 1] - p[j + 1]); j += 2 * b.ld; }
-              if (j === bi) b.ld = -b.ld; // конец линии — обратно
-              else {
-                let tx = p[j] - b.x, tz = p[j + 1] - b.z; const dl = Math.hypot(tx, tz) || 1; tx /= dl; tz /= dl;
-                const sx = -tz * b.side, sz = tx * b.side;
-                if (isW(p[j] + sx, p[j + 1] + sz)) { tx = p[j] + sx - b.x; tz = p[j + 1] + sz - b.z; }
-                want = Math.atan2(tx * b.hz - tz * b.hx, tx * b.hx + tz * b.hz) * -1;
-              }
-            }
-          }
-          // вода впереди: лучи веером
-          const angs = [0, -0.35, 0.35, -0.8, 0.8, -1.3, 1.3];
-          const free = angs.map((a) => { const c = Math.cos(a), s = Math.sin(a); return rayFree(b.x, b.z, b.hx * c - b.hz * s, b.hz * c + b.hx * s, look, 12); });
-          if (free[0] < look * 0.95 || !b.line) {
-            let bi = 0, bv = -1e9;
-            for (let k = 0; k < angs.length; k++) { const sc = free[k] - Math.abs(angs[k]) * 12 - (b.line ? Math.abs(angs[k] - want) * 10 : 0); if (sc > bv) { bv = sc; bi = k; } }
-            if (free[0] >= look * 0.95 && !b.line) { // в открытой воде: держаться середины, иногда менять курс
-              const l = rayFree(b.x, b.z, b.hz, -b.hx, 240, 20), r = rayFree(b.x, b.z, -b.hz, b.hx, 240, 20);
-              want = clamp((r - l) / 480, -0.3, 0.3);
-              if (R() < 0.02) want += (R() - 0.5) * 0.8;
-            } else want = angs[bi];
-            if (free[bi] < b.len * 0.6) { b.stuck += 0.25; want = 1.6 * Math.sign(want || 1); } else b.stuck = Math.max(0, b.stuck - 0.25);
-            b.slow = free[0] < look * 0.5;
-          } else b.slow = false;
-          // не сталкиваться с другими судами
-          for (const o of boats) if (o !== b) { const dx = o.x - b.x, dz = o.z - b.z, d = Math.hypot(dx, dz); if (d < (b.len + o.len) * 0.9 + 30 && dx * b.hx + dz * b.hz > 0) { const side = dx * (-b.hz) + dz * b.hx; want += side > 0 ? -0.5 : 0.5; b.slow = true; } }
-          b.turn = clamp(want, -1, 1);
-        }
-        // поворот: angle > 0 — вправо (по часовой, если смотреть сверху)
-        const rate = (b.len > 50 ? 0.12 : b.len > 20 ? 0.22 : 0.45) * b.turn;
-        const c = Math.cos(rate * dt), s = Math.sin(rate * dt);
-        const hx = b.hx * c - b.hz * s, hz = b.hz * c + b.hx * s; b.hx = hx; b.hz = hz;
-        const vt = b.slow ? b.vmax * 0.45 : b.vmax;
-        b.v += clamp(vt - b.v, -1.2 * dt, 0.6 * dt);
-        const nx = b.x + b.hx * b.v * dt, nz = b.z + b.hz * b.v * dt;
-        if (isW(nx + b.hx * b.len / 2, nz + b.hz * b.len / 2)) { b.x = nx; b.z = nz; } else { b.v = 0; b.stuck += dt; }
-        if (b.stuck > 8 || Math.hypot(b.x - cx, b.z - cz) > rad * 1.25) { boats[i] = boats[boats.length - 1]; boats.pop(); continue; }
-        const rock = Math.sin(clock * 0.9 + b.ph) * 0.015;
+        if (b.rt) stepLine(b, dt); else stepFree(b, dt);
+        if (b.stuck > 12 || (b.rt && b.rt.S.length > 4000) || Math.hypot(b.x - cx, b.z - cz) > rad * 1.25) { boats[i] = boats[boats.length - 1]; boats.pop(); continue; }
+        const rock = Math.sin(clock * 0.9 + b.ph) * 0.012;
         put(BOAT_I[b.kind], b.x, 0, b.z, b.hx, rock, b.hz, 1, 1, 1, b.c1, b.c2);
         if (b.v > 1) put(WAKE, b.x - b.hx * b.len * 0.45, 0.25, b.z - b.hz * b.len * 0.45, b.hx, 0, b.hz, b.wid * 2.2 + b.v * 1.5, 1, b.len * 2.5 + b.v * 14);
         if (lights) {
-          const hl = b.len / 2, px = -b.hz, pz = b.hx, w = b.wid / 2;
-          addPt(b.x + b.hx * hl * 0.8 - px * w, 2, b.z + b.hz * hl * 0.8 - pz * w, 1, 0.1, 0.08, 1.2);
-          addPt(b.x + b.hx * hl * 0.8 + px * w, 2, b.z + b.hz * hl * 0.8 + pz * w, 0.1, 1, 0.3, 1.2);
+          const hl = b.len / 2, px = -b.hz, pz = b.hx, w = b.wid / 2, y = b.len > 50 ? 4 : 1.6;
+          addPt(b.x + b.hx * hl * 0.5 - px * w, y, b.z + b.hz * hl * 0.5 - pz * w, 1, 0.1, 0.08, 1.2);
+          addPt(b.x + b.hx * hl * 0.5 + px * w, y, b.z + b.hz * hl * 0.5 + pz * w, 0.1, 1, 0.3, 1.2);
           addPt(b.x, Math.min(b.len * 0.2, 14) + 3, b.z, 1, 0.95, 0.85, 1.4);
         }
       }
@@ -1184,12 +1696,39 @@
     };
     /* Стоянки ищем по маске земли: перроны в ней светлее рулёжек (канал G ≈ 120…220), здания терминалов — по сетке
        столкновений world.obstacleAt. От всех полос держимся дальше 110 м — полоса игрока остаётся свободной. */
-    function buildAirports() {
+    function* buildAirports() {
       const rnd = rng(1234567);
+      let Y = 0;
       const allRw = world.runways || [];
       const rwDist = (x, z) => { let m = 1e9; for (const r of allRw) { const d = segDist(x, z, r.x1, r.z1, r.x2, r.z2) - r.w / 2; if (d < m) m = d; } return m; };
       const apron = (x, z) => { const s = maskAt(x, z); return s && s[0] < 110 && s[2] < 110 && s[1] >= 112 && s[1] <= 225; };
       const paved = (x, z) => { const s = maskAt(x, z); return s && s[0] < 110 && s[2] < 120 && s[1] >= 35; };
+      /* Городские дороги у аэропортов: в маске они такие же светлые, как перрон, и самолёты вставали на шоссе
+         (Стамбул, Сидней). Отрезки дорог в рамках аэропортов раскладываем по клеткам 100 м; полуширина — по классу. */
+      const RC = 100, rGrid = new Map(), rSeg = [], rcK = (i, j) => (i + 32768) * 65536 + (j + 32768);
+      const boxes = [];
+      for (const icao in world.airports || {}) { const ap = ((world.data && world.data.airports) || []).find((a) => a.icao === icao); if (ap && ap.bbox) boxes.push(ap.bbox); }
+      if (boxes.length && roads) for (const r of roads) {
+        if ((++Y & 1023) === 0) yield;
+        const p = r.p; if (!p || p.length < 4) continue;
+        const hw = [16, 11, 8, 6][clamp(r.c | 0, 0, 3)];
+        for (let i = 2; i < p.length; i += 2) {
+          const x1 = p[i - 2], z1 = p[i - 1], x2 = p[i], z2 = p[i + 1];
+          let inBox = false;
+          for (const bb of boxes) if (Math.max(x1, x2) > bb[0] - 60 && Math.min(x1, x2) < bb[2] + 60 && Math.max(z1, z2) > bb[1] - 60 && Math.min(z1, z2) < bb[3] + 60) { inBox = true; break; }
+          if (!inBox) continue;
+          const id = rSeg.length; rSeg.push([x1, z1, x2, z2, hw]);
+          for (let ci = Math.floor((Math.min(x1, x2) - hw) / RC); ci <= Math.floor((Math.max(x1, x2) + hw) / RC); ci++)
+            for (let cj = Math.floor((Math.min(z1, z2) - hw) / RC); cj <= Math.floor((Math.max(z1, z2) + hw) / RC); cj++) {
+              const k = rcK(ci, cj); let l = rGrid.get(k); if (!l) rGrid.set(k, (l = [])); l.push(id);
+            }
+        }
+      }
+      const onRoad = (x, z) => {
+        const l = rGrid.get(rcK(Math.floor(x / RC), Math.floor(z / RC))); if (!l) return false;
+        for (const id of l) { const q = rSeg[id]; if (segDist(x, z, q[0], q[1], q[2], q[3]) < q[4]) return true; }
+        return false;
+      };
       for (const icao in world.airports || {}) {
         const A = world.airports[icao];
         const ap = ((world.data && world.data.airports) || []).find((a) => a.icao === icao);
@@ -1202,13 +1741,15 @@
         // 1) клетки перрона
         const STEP = 14, cells = [];
         for (let x = bx0; x < bx1; x += STEP) for (let z = bz0; z < bz1; z += STEP) {
-          if (!apron(x, z) || blocked(x, z) || rwDist(x, z) < 110) continue;
+          if ((++Y & 31) === 0) yield;
+          if (!apron(x, z) || blocked(x, z) || onRoad(x, z) || rwDist(x, z) < 110) continue;
           cells.push([x, z]);
         }
         if (!cells.length) continue;
         // 2) места у терминалов: ближайшее здание в одном из 12 направлений
         const cand = [];
         for (const [x, z] of cells) {
+          if ((++Y & 7) === 0) yield;
           if (rnd() > 0.5) continue;
           let best = 1e9, ba = 0;
           for (let k = 0; k < 12; k++) { const a = k / 12 * TAU, hx = Math.cos(a), hz = Math.sin(a); for (let d = 6; d <= 54; d += 6) if (blocked(x + hx * d, z + hz * d)) { if (d < best) { best = d; ba = a; } break; } }
@@ -1219,6 +1760,7 @@
         const mine = [];
         const limit = small ? 8 : big ? 40 : 26;
         for (const [x, z, a, d] of cand) {
+          if ((++Y & 3) === 0) yield;
           if (mine.length >= limit) break;
           const ga = small && icao === 'LIRU';
           const wide = !small && big && rnd() < 0.28;
@@ -1232,7 +1774,7 @@
           const rx = -hz, rz = hx;
           for (const [u, w] of [[0, 0], [len / 2, 0], [-len / 2, 0], [-len * 0.1, span / 2], [-len * 0.1, -span / 2], [-len / 2, span * 0.18], [-len / 2, -span * 0.18]]) {
             const qx = px + hx * u + rx * w, qz = pz + hz * u + rz * w;
-            if (blocked(qx, qz) || !paved(qx, qz) || rwDist(qx, qz) < 90) { ok = false; break; }
+            if (blocked(qx, qz) || !paved(qx, qz) || onRoad(qx, qz) || rwDist(qx, qz) < 90) { ok = false; break; }
           }
           if (!ok) continue;
           const lv = livs[(rnd() * livs.length) | 0];
@@ -1271,6 +1813,7 @@
           const nx = -rw.uz, nz = rw.ux;
           let best = null;
           for (const sd of [-1, 1]) for (let off = rw.w / 2 + 120; off <= 420; off += 15) {
+            yield;
             const N = Math.floor(rw.len / 25); let run = 0, bestRun = 0, runEnd = 0;
             for (let i = 0; i <= N; i++) {
               const s = i * 25, x = rw.x1 + rw.ux * s + nx * off * sd, z = rw.z1 + rw.uz * s + nz * off * sd;
@@ -1289,8 +1832,8 @@
         }
       }
     }
-    let tAir = 0;
-    { const ta = performance.now(); try { buildAirports(); } catch (e) { console.warn('Life: аэропорты', e); } tAir = performance.now() - ta; }
+    let tAir = 0, airReady = false;
+    { const ta = performance.now(); runGen(buildAirports(), 0, () => { airReady = true; tAir = performance.now() - ta; stat.airMs = Math.round(tAir); stat.stands = stands.length; stat.taxis = taxis.length; stat.gse = gseStatic.length + gseMove.length; }); }
 
     function updateAirports(dt, cam, ac) {
       JET.n = 0; GA.n = 0; for (const k in GSE_I) GSE_I[k].n = 0;
@@ -1358,11 +1901,11 @@
     /* ================= КАДР ================= */
     const fwdV = new THREE.Vector3();
     const camP = { x: 0, y: 0, z: 0 }, fwd = { x: 0, z: 1 };
-    let firstCars = true, firstPeople = true, firstBoats = true;
+    let firstCars = true, firstPeople = true, firstBoats = true, fillN = 0, fillP = 0, fillB = 0;
     let lastQ = null;
     const carList = Object.values(CAR_I).concat(BEAM ? [BEAM] : []), boatList = Object.values(BOAT_I).concat([WAKE]), airList = [JET, GA].concat(Object.values(GSE_I));
     const zero = (list) => { for (const I of list) { I.n = 0; I.m.count = 0; } };
-    const stat = { cars: 0, people: 0, boats: 0, planes: 0, ms: 0, msMax: 0, graphMs: Math.round(tGraph), airMs: Math.round(tAir), edges: G ? G.nE : 0, nodes: G ? G.nN : 0, fallbackRoads, stands: stands.length, taxis: taxis.length, gse: gseStatic.length + gseMove.length, parks: PARKS.length, waterLines: WL.length };
+    Object.assign(stat, { cars: 0, people: 0, boats: 0, planes: 0, ms: 0, msMax: 0, graphMs: Math.round(tGraph), airMs: Math.round(tAir), edges: G ? G.nE : 0, nodes: G ? G.nN : 0, fallbackRoads, stands: stands.length, taxis: taxis.length, gse: gseStatic.length + gseMove.length, parks: PARKS.length, waterLines: WS.length, buildMs: 0, jobMax: 0, jobN: 0, jobMs: 0, firstMs: 0 }, { piers: stat.piers || 0, pierMs: stat.pierMs || 0 });
 
     function update(dt, camera, w, ac) {
       if (!camera) return;
@@ -1388,9 +1931,10 @@
         const lowQ = qq.carCls[3] === 0;
         for (let i = cars.length - 1; i >= 0; i--) { const c = cars[i]; if ((c.rx - cx) ** 2 + (c.rz - cz) ** 2 > (rad * 1.2) ** 2 || (lowQ && G.eCls[c.e] > 1)) killCar(i); }
         while (cars.length > target) killCar((R() * cars.length) | 0);
+        // первое заполнение — порциями не дольше ~3 мс за кадр (раньше все 400+ машин за один кадр)
         let budget = firstCars ? target : 25, fails = 0;
-        while (cars.length < target && budget > 0 && fails < (firstCars ? 500 : 40)) { if (spawnCar(cx, cz, rad, camP, fwd, firstCars)) budget--; else fails++; }
-        firstCars = false;
+        while (cars.length < target && budget > 0 && fails < (firstCars ? 500 : 40) && performance.now() - tu < 2) { if (spawnCar(cx, cz, rad, camP, fwd, firstCars)) budget--; else fails++; }
+        if (!firstCars || cars.length >= target || fails >= 500 || ++fillN > 40) { firstCars = false; fillN = 0; }
         updateCars(dt, camP);
       } else zero(carList);
 
@@ -1400,32 +1944,35 @@
         const target = Math.round(qq.people * (hours < 6 || hours >= 23 ? 0.3 : hours >= 20 ? 0.6 : 1));
         while (people.length > target) people.pop();
         let budget = firstPeople ? target : 12, fails = 0;
-        while (people.length < target && budget > 0 && fails < (firstPeople ? 400 : 30)) { if (spawnPerson(cx, cz, rad, camP, fwd, firstPeople)) budget--; else fails++; }
-        firstPeople = false;
+        while (people.length < target && budget > 0 && fails < (firstPeople ? 400 : 30) && performance.now() - tu < 3) { if (spawnPerson(cx, cz, rad, camP, fwd, firstPeople)) budget--; else fails++; }
+        if (!firstPeople || people.length >= target || fails >= 400 || ++fillP > 40) { firstPeople = false; fillP = 0; }
         updatePeople(dt, cx, cz, rad);
       } else { people.length = 0; zero([PPL]); firstPeople = true; }
 
       // катера
-      if (qq.boats > 0 && alt < 3500) {
+      if (qq.boats > 0 && alt < 3500 && pierReady) {
         const rad = 2600, cx = camP.x + fwd.x * 900, cz = camP.z + fwd.z * 900;
         while (boats.length > qq.boats) boats.pop();
         let budget = firstBoats ? qq.boats : 2, fails = 0;
-        while (boats.length < qq.boats && budget > 0 && fails < (firstBoats ? 160 : 6)) { if (spawnBoat(cx, cz, rad, camP, fwd, firstBoats)) budget--; else fails++; }
-        firstBoats = false;
+        while (boats.length < qq.boats && budget > 0 && fails < (firstBoats ? 160 : 6) && performance.now() - tu < 4) { if (spawnBoat(cx, cz, rad, camP, fwd, firstBoats)) budget--; else fails++; }
+        if (!firstBoats || boats.length >= qq.boats || fails >= 160 || ++fillB > 40) { firstBoats = false; fillB = 0; }
         updateBoats(dt, cx, cz, rad);
       } else { boats.length = 0; zero(boatList); firstBoats = true; }
 
       // аэропорты
-      if (alt < 6000) updateAirports(dt, camP, ac); else zero(airList);
+      if (alt < 6000 && airReady) updateAirports(dt, camP, ac); else zero(airList);
 
       pts.visible = ptN > 0;
       ptGeo.setDrawRange(0, ptN);
       if (ptN) { ptGeo.attributes.position.needsUpdate = true; ptGeo.attributes.aCol.needsUpdate = true; ptGeo.attributes.aSize.needsUpdate = true; }
       stat.cars = cars.length; stat.people = people.length; stat.boats = boats.length; stat.planes = JET.n + GA.n;
       const ms = performance.now() - tu; stat.ms = stat.ms * 0.95 + ms * 0.05; stat.msMax = Math.max(stat.msMax * 0.995, ms);
+      if (ms > stat.firstMs) stat.firstMs = +ms.toFixed(2);   // самый долгий кадр жизни (с первым заполнением)
+      stat.jobMax = +jobMax.toFixed(2); stat.jobN = jobN; stat.jobMs = Math.round(jobMs); stat.stepMax = stepMax; stat.profN = profN;
     }
 
     function dispose() {
+      dead = true; for (const j of jobs) if (j && j.cancel) j.cancel(); jobs.length = 0;
       for (const o of objs) { scene.remove(o); if (o.geometry) o.geometry.dispose(); if (o.isInstancedMesh && o.dispose) { try { o.dispose(); } catch (e) { /* нет в этой версии */ } } }
       wakeGeo.dispose(); beamGeo.dispose();
       for (const m of mats) m.dispose();
@@ -1433,7 +1980,8 @@
       G = null;
     }
 
-    return { update, dispose, stats: () => Object.assign({}, stat), _dbg: { get G() { return G; }, cars, people, boats, stands, taxis, gseMove, objs } };
+    stat.buildMs = +(performance.now() - t0).toFixed(1);
+    return { update, dispose, stats: () => Object.assign({}, stat), _dbg: { get G() { return G; }, cars, people, boats, stands, taxis, gseMove, objs, pierAt, get pierReady() { return pierReady; } } };
   }
 
   window.Life = {

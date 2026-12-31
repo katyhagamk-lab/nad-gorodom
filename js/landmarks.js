@@ -9,6 +9,10 @@
      bridge — { half, cross }: убрать простые мосты OpenStreetMap в коридоре вдоль оси X модели;
      col   — препятствия для столкновений: { r, top, min, x, z } (цилиндр) или { w, d, top, min, x, z, rot } (коробка);
      build(k, c) — рисует модель набором k (см. класс Kit), c = { q: 0|1|2 качество, world, part(), light() }.
+     far(k, c) — дальняя упрощённая версия (строится сразу); тогда build(k, c) или parts: [fn, …] — подробная версия, она строится
+     по куску за кадр, когда камера ближе near × 1.7, и показывается ближе near (м). minQ — с какого качества строить подробную (1).
+     lazy — строить в полёте, даже без far. glass — модель пользуется стеклом небоскрёбов (c.tk() — набор TKit), instanced —
+     повторяющимися деталями (c.inst(kit, матрицы) — InstancedMesh). clear: { x, z, r, minTop, maxTop }.
    - Новый город: Landmarks.register('cityId', описание или массив описаний). Можно вызывать из другого файла,
      подключённого после этого, — модели появятся при следующей загрузке города.
    - world.js вызывает Landmarks.prepare(world, cityId) до постройки кварталов и Landmarks.build(world, cityId) после. */
@@ -196,6 +200,310 @@
   const shape = (n, fn, rot, cx, cz) => { const a = []; for (let i = 0; i < n; i++) { const t = (i / n) * Math.PI * 2; const r = fn(t); const tt = t + (rot || 0) * D2R; a.push([(cx || 0) + Math.cos(tt) * r, (cz || 0) + Math.sin(tt) * r]); } return a; };
   const lerp = (a, b, t) => a + (b - a) * t;
   const clamp01 = (t) => Math.max(0, Math.min(1, t));
+
+  /* ---------- стеклянные небоскрёбы: свой набор и свой шейдер ----------
+     TKit — тот же Kit, но у каждой вершины ещё параметры фасада aT = (высота этажа, шаг импостов, доля глухой перемычки,
+     узор + 0.1 × цвет подсветки), а геометрия индексная. skin() строит оболочку по сечениям с плавными нормалями и
+     непрерывной координатой вдоль фасада, поэтому изогнутое стекло отражает небо без граней.
+     Стили (целая часть aUV.z): 20 — стекло, 21 — стекло + вертикальные светодиодные линии, 22 — стекло + горизонтальные
+     линии, 23 — медиафасад (ночью светится целиком), 24 — светлый металл со светящейся ночью кромкой, 25 — металл без подсветки.
+     Узоры: 0 — простой витраж, 1 — «Федерация» (частые тёмные пояса), 2 — «Меркурий» (медь, тёмные вертикальные рёбра),
+     3 — «Город столиц» (серые пояса, панели со сдвигом), 4 — Neva (светлые каменные простенки, тёмные техэтажи),
+     5 — «Евразия» (стальные рёбра), 6 — «Эволюция» (стекло без рам, белые ламели на лентах), 7 — «Империя» (тёмные пояса),
+     8 — ОКО, 9 — жилая башня (окна с простенками), 10 — бетон с окнами («Башня 2000»).
+     Цвета подсветки: 0 холодный белый, 1 синий, 2 золотой, 3 малиновый, 4 бирюзовый, 5 тёплый белый, 6 красный, 7 зелёный. */
+  class TKit extends Kit {
+    constructor(q, lights) { super(q, lights); this.t = []; this.idx = []; this.nv = 0; this.T = [3.6, 1.5, 0.22, 0]; this.N3 = new THREE.Matrix3(); this._n = new THREE.Vector3(); }
+    place(x, z, rot) { super.place(x, z, rot); this.N3.setFromMatrix4(this.M); }
+    /* параметры фасада для следующих деталей */
+    fac(fh, mw, sp, pat, pal) { this.T = [fh, mw, sp, (pat || 0) + (pal || 0) * 0.1 + 0.001]; return this; }
+    _push(x, y, z, nx, ny, nz, c, style) { super._push(x, y, z, nx, ny, nz, c, style); const T = this.T; this.t.push(T[0], T[1], T[2], T[3]); this.idx.push(this.nv++); }
+    /* одна вершина с заданной координатой вдоль фасада u (без индекса) */
+    _vx(x, y, z, nx, ny, nz, u, c, style) {
+      const v = this._v.set(x, y, z).applyMatrix4(this.M), n = this._n.set(nx, ny, nz).applyMatrix3(this.N3);
+      this.pos.push(v.x, v.y, v.z); this.nor.push(n.x, n.y, n.z); this.col.push(c[0], c[1], c[2]); this.uvw.push(u, y, style);
+      const T = this.T; this.t.push(T[0], T[1], T[2], T[3]);
+      return this.nv++;
+    }
+    /* оболочка по сечениям secs [{ y, pts: [[x, z], …] }] (одинаковое число точек, контур замкнут).
+       crease — угол излома в градусах (меньше — плавно), top — закрыть верх (цвет крыши), open — не замыкать контур */
+    skin(secs, col, style, crease, top, open) {
+      const S = secs.length, n = secs[0].pts.length, cosC = Math.cos((crease === undefined ? 32 : crease) * D2R);
+      const P0 = secs[Math.min(S - 1, S >> 1)].pts;
+      let A = 0; for (let j = 0; j < n; j++) { const a = P0[j], b = P0[(j + 1) % n]; A += a[0] * b[1] - b[0] * a[1]; }
+      const sg = A > 0 ? 1 : -1;
+      const en = (P, j) => { const a = P[j], b = P[(j + 1) % n]; let dx = b[0] - a[0], dz = b[1] - a[1]; const l = Math.hypot(dx, dz) || 1; return [sg * dz / l, -sg * dx / l]; };
+      // излом в точке j: по среднему сечению, одинаково для всех сечений
+      const crs = []; for (let j = 0; j < n; j++) { if (open && (j === 0 || j === n - 1)) { crs.push(false); continue; } const a = en(P0, (j - 1 + n) % n), b = en(P0, j); crs.push(a[0] * b[0] + a[1] * b[1] < cosC); }
+      const cols = []; // столбцы: [j, сторона: 0 — общая, -1 — для ребра слева, 1 — справа]
+      const m = open ? n : n + 1;
+      for (let jj = 0; jj < m; jj++) { const j = jj % n; if (crs[j]) { if (jj > 0) cols.push([j, -1, jj]); if (jj < m - 1 || open) cols.push([j, 1, jj]); } else cols.push([j, 0, jj]); }
+      const rows = [];
+      for (let i = 0; i < S; i++) {
+        const P = secs[i].pts, y = secs[i].y, ia = Math.max(0, i - 1), ib = Math.min(S - 1, i + 1);
+        const dY = secs[ib].y - secs[ia].y;
+        let u = 0; const us = [0]; for (let j = 1; j <= n; j++) { u += Math.hypot(P[j % n][0] - P[j - 1][0], P[j % n][1] - P[j - 1][1]); us.push(u); }
+        const row = [];
+        for (const c of cols) {
+          const j = c[0];
+          let nx, nz;
+          if (c[1] < 0) [nx, nz] = en(P, (j - 1 + n) % n);
+          else if (c[1] > 0 || (open && j === n - 1)) [nx, nz] = c[1] > 0 ? en(P, j) : en(P, (j - 1 + n) % n);
+          else if (open && j === 0) [nx, nz] = en(P, 0);
+          else { const a = en(P, (j - 1 + n) % n), b = en(P, j); nx = a[0] + b[0]; nz = a[1] + b[1]; const l = Math.hypot(nx, nz) || 1; nx /= l; nz /= l; }
+          const pa = secs[ia].pts[j], pb = secs[ib].pts[j];
+          const dOut = (pb[0] - pa[0]) * nx + (pb[1] - pa[1]) * nz;
+          let ny = -dOut, h = dY; const l = Math.hypot(h, ny) || 1;
+          row.push(this._vx(P[j][0], y, P[j][1], nx * h / l, ny / l, nz * h / l, us[c[2]], col, style));
+        }
+        rows.push(row);
+      }
+      const I = this.idx;
+      for (let i = 0; i < S - 1; i++) for (let c = 0; c < cols.length - 1; c++) {
+        if (cols[c][2] === cols[c + 1][2]) continue; // две половины излома в одной точке
+        const a = rows[i][c], b = rows[i][c + 1], d = rows[i + 1][c], e = rows[i + 1][c + 1];
+        if (sg > 0) I.push(a, d, b, b, d, e); else I.push(a, b, d, b, e, d);
+      }
+      if (top) this.cap(secs[S - 1].pts, secs[S - 1].y, top, 0.5);
+    }
+    /* плоская крышка контура на высоте y (нормаль вверх или вниз) */
+    cap(pts, y, col, style, down) {
+      const tri = THREE.ShapeUtils.triangulateShape(pts.map((p) => new THREE.Vector2(p[0], p[1])), []);
+      const base = this.nv;
+      for (const p of pts) this._vx(p[0], y, p[1], 0, down ? -1 : 1, 0, p[0], col, style);
+      for (const t of tri) {
+        const a = pts[t[0]], b = pts[t[1]], c = pts[t[2]];
+        const up = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0]) < 0;
+        if (up !== !!down) this.idx.push(base + t[0], base + t[1], base + t[2]); else this.idx.push(base + t[0], base + t[2], base + t[1]);
+      }
+    }
+    /* призма по контуру с плавными нормалями на изгибах */
+    prismP(pts, y0, y1, col, style, top, crease) { this.skin([{ y: y0, pts }, { y: y1, pts }], col, style, crease, top); }
+    mesh(mat) {
+      if (!this.pos.length) return null;
+      const geo = new THREE.BufferGeometry();
+      geo.setAttribute('position', new THREE.Float32BufferAttribute(this.pos, 3));
+      geo.setAttribute('normal', new THREE.Float32BufferAttribute(this.nor, 3));
+      geo.setAttribute('aCol', new THREE.Float32BufferAttribute(this.col, 3));
+      geo.setAttribute('aUV', new THREE.Float32BufferAttribute(this.uvw, 3));
+      geo.setAttribute('aT', new THREE.Float32BufferAttribute(this.t, 4));
+      geo.setIndex(this.nv > 65535 ? new THREE.Uint32BufferAttribute(this.idx, 1) : new THREE.Uint16BufferAttribute(this.idx, 1));
+      geo.computeBoundingSphere();
+      this.pos = this.nor = this.col = this.uvw = this.t = this.idx = null;
+      return new THREE.Mesh(geo, mat);
+    }
+  }
+
+  /* контуры: центр, сдвиг наружу (для поясов и рёбер), масштаб к точке, поворот */
+  const centerOf = (P) => { let x = 0, z = 0; for (const p of P) { x += p[0]; z += p[1]; } return [x / P.length, z / P.length]; };
+  const scalePts = (P, s, c) => P.map((p) => [c[0] + (p[0] - c[0]) * s, c[1] + (p[1] - c[1]) * s]);
+  const rotPts = (P, a, c) => { const cs = Math.cos(a * D2R), sn = Math.sin(a * D2R); return P.map((p) => { const x = p[0] - c[0], z = p[1] - c[1]; return [c[0] + x * cs - z * sn, c[1] + x * sn + z * cs]; }); };
+  function offsetPts(P, d) {
+    const n = P.length; let A = 0; for (let j = 0; j < n; j++) { const a = P[j], b = P[(j + 1) % n]; A += a[0] * b[1] - b[0] * a[1]; }
+    const sg = A > 0 ? 1 : -1, out = [];
+    for (let j = 0; j < n; j++) {
+      const a = P[(j - 1 + n) % n], b = P[j], c = P[(j + 1) % n];
+      const n1 = [sg * (b[1] - a[1]), -sg * (b[0] - a[0])], n2 = [sg * (c[1] - b[1]), -sg * (c[0] - b[0])];
+      const l1 = Math.hypot(n1[0], n1[1]) || 1, l2 = Math.hypot(n2[0], n2[1]) || 1;
+      let mx = n1[0] / l1 + n2[0] / l2, mz = n1[1] / l1 + n2[1] / l2; const ml = Math.hypot(mx, mz) || 1; mx /= ml; mz /= ml;
+      const k = Math.min(2.5, 1 / Math.max(0.4, mx * n1[0] / l1 + mz * n1[1] / l1));
+      out.push([b[0] + mx * d * k, b[1] + mz * d * k]);
+    }
+    return out;
+  }
+  /* контур с равномерно расставленными точками (для плавных оболочек): каждая сторона делится на куски не длиннее step */
+  function densify(P, step) {
+    const out = [];
+    for (let j = 0; j < P.length; j++) {
+      const a = P[j], b = P[(j + 1) % P.length], L = Math.hypot(b[0] - a[0], b[1] - a[1]), k = Math.max(1, Math.ceil(L / step));
+      for (let i = 0; i < k; i++) out.push([a[0] + (b[0] - a[0]) * i / k, a[1] + (b[1] - a[1]) * i / k]);
+    }
+    return out;
+  }
+  /* прямоугольник со скруглёнными углами (r) — для плавных башен */
+  function rrect(w, d, r, seg, rot, cx, cz) {
+    const out = [], hw = w / 2 - r, hd = d / 2 - r;
+    const C = [[hw, hd, 0], [-hw, hd, 90], [-hw, -hd, 180], [hw, -hd, 270]];
+    for (const c of C) for (let i = 0; i <= seg; i++) { const a = (c[2] + 90 * i / seg) * D2R; out.push([c[0] + Math.cos(a) * r, c[1] + Math.sin(a) * r]); }
+    return rotPts(out.map((p) => [p[0] + (cx || 0), p[1] + (cz || 0)]), rot || 0, [cx || 0, cz || 0]);
+  }
+
+  /* шейдер стекла: тени и отражения считаем как у остальных зданий; общие функции (туман, шум, фары) берём из шейдера домов */
+  const TW_VS = `#include <common>
+#include <logdepthbuf_pars_vertex>
+attribute vec3 aCol; attribute vec3 aUV; attribute vec4 aT;
+varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF; varying vec4 vT;
+void main(){ vec4 w = modelMatrix * vec4(position, 1.); vW = w.xyz; vN = normal; vCol = aCol; vUV = aUV; vF = vec2(0.); vT = aT;
+  gl_Position = projectionMatrix * viewMatrix * w;
+  #include <logdepthbuf_vertex>
+}`;
+  const TW_COMMON = `#include <logdepthbuf_pars_fragment>
+uniform vec3 uSunDir; uniform vec3 uSunCol; uniform vec3 uSkyCol; uniform vec3 uGroundCol;
+uniform vec3 uFogCol; uniform float uFogDens; uniform float uNight; uniform float uTime; uniform float uHdr;
+uniform vec3 uCamPos; uniform vec3 uLLPos; uniform vec3 uLLDir; uniform float uLLOn;
+varying vec3 vW; varying vec3 vN; varying vec3 vCol; varying vec3 vUV; varying vec2 vF;
+float hash12(vec2 p){ vec3 p3 = fract(vec3(p.xyx) * .1031); p3 += dot(p3, p3.yzx + 33.33); return fract((p3.x + p3.y) * p3.z); }
+float vnoise(vec2 p){ vec2 i=floor(p), f=fract(p); f=f*f*(3.-2.*f); return mix(mix(hash12(i),hash12(i+vec2(1,0)),f.x), mix(hash12(i+vec2(0,1)),hash12(i+vec2(1,1)),f.x), f.y); }
+vec3 applyFog(vec3 c, vec3 wp){ float d = length(wp - uCamPos); float f = 1.0 - exp(-pow(d * uFogDens, 1.35)); return mix(c, uFogCol, clamp(f, 0., 1.)); }
+vec3 landingLight(vec3 wp, vec3 n){ if (uLLOn < 0.5) return vec3(0.); vec3 L = wp - uLLPos; float d = length(L); L /= d;
+  return vec3(1.0, 0.95, 0.85) * smoothstep(0.93, 0.985, dot(L, uLLDir)) * clamp(140.0 / (d + 10.0), 0., 3.) * max(dot(n, -L), 0.0); }
+`;
+  const TW_MAIN = `
+varying vec4 vT;
+vec3 twPal(float i){
+  if (i < 0.5) return vec3(0.70, 0.85, 1.0);
+  if (i < 1.5) return vec3(0.20, 0.48, 1.0);
+  if (i < 2.5) return vec3(1.0, 0.64, 0.24);
+  if (i < 3.5) return vec3(0.95, 0.26, 0.78);
+  if (i < 4.5) return vec3(0.22, 0.92, 1.0);
+  if (i < 5.5) return vec3(1.0, 0.86, 0.64);
+  if (i < 6.5) return vec3(1.0, 0.16, 0.08);
+  return vec3(0.32, 1.0, 0.48);
+}
+/* отражение: небо, дымка у горизонта, силуэты соседних башен, блик солнца в облаках */
+vec3 twEnv(vec3 R, float seed){
+  float up = R.y;
+  vec3 skyc = mix(uFogCol * 1.04, uSkyCol * 1.3, smoothstep(0.0, 0.55, up));
+  float ang = atan(R.z, R.x);
+  float sil = vnoise(vec2(ang * 8. + seed * 40., seed * 7.)) * 0.15 + vnoise(vec2(ang * 27. + seed * 13., 2.)) * 0.05 - 0.02;
+  float isSky = smoothstep(sil - 0.015, sil + 0.015, up);
+  vec3 city = mix(uGroundCol * 0.85, uFogCol * 0.8, 0.5) * (0.8 + 0.4 * vnoise(vec2(ang * 40. + seed * 9., up * 30.)));
+  vec3 c = mix(city, skyc, isSky);
+  c += uSunCol * pow(max(dot(R, uSunDir), 0.), 10.) * 0.3 * (1. - uNight);
+  return c;
+}
+void main(){
+  #include <logdepthbuf_fragment>
+  vec3 n = normalize(vN);
+  float style = floor(vUV.z + 0.001), seed = fract(vUV.z);
+  vec3 base = pow(vCol, vec3(2.2));
+  vec3 V = normalize(uCamPos - vW);
+  float sun = max(dot(n, uSunDir), 0.);
+  vec3 lightW = uSkyCol * (0.55 + 0.45 * n.y) * 0.75 + uSunCol * sun * 0.95 + uGroundCol * 0.15;
+  float pat = floor(vT.w + 0.01), pal = floor(fract(vT.w + 0.01) * 10. + 0.2);
+  vec3 col = base * lightW, emis = vec3(0.);
+  if (style > 25.5) {
+    // видеоэкран: сюжеты сменяются каждые 4 с, бегущая строка, точки светодиодов вблизи; светится и днём
+    vec2 sv = vUV.xy;
+    float tc = uTime * 0.25 + seed * 13., tt = floor(tc), ph = fract(tc);
+    vec2 qv = sv * vec2(0.07, 0.09) + vec2(tt * 7.3, tt * 3.1);
+    float na = vnoise(qv), nb = vnoise(qv * 2.3 + 5.);
+    vec3 c1 = twPal(mod(tt + pal, 8.)), c2 = twPal(mod(tt * 3. + pal + 2., 8.));
+    vec3 scr = mix(c1, c2, smoothstep(0.35, 0.65, na)) * (0.45 + 0.7 * nb);
+    float row = floor(sv.y * 0.11);
+    float band = step(0.82, fract(sv.y * 0.11)) * step(0.45, vnoise(vec2(sv.x * 0.8 - uTime * 7., row * 3.)));
+    scr = mix(scr, vec3(1.), band * 0.7);
+    vec2 px = fract(sv * 3.); float pf = fwidth(sv.x * 3.);
+    scr *= mix(1., 0.7 + 0.3 * step(0.3, px.x) * step(0.3, px.y), clamp(1. - pf * 2., 0., 1.));
+    scr *= 0.25 + 0.75 * smoothstep(0., 0.06, ph);
+    if (abs(n.y) > 0.5) scr *= 0.;
+    col = base * lightW * 0.15;
+    emis = scr * (0.9 * (1. - uNight) + 1.5 * uNight);
+  } else if (style > 23.5) {
+    // светлый металл: ленты, рамы, рёбра; ночью кромка светится
+    vec3 R = reflect(-V, n);
+    float fres = 0.06 + 0.94 * pow(1. - max(dot(V, n), 0.), 5.);
+    col = mix(base * lightW, twEnv(R, seed) * (0.45 + base), 0.15 + 0.5 * fres) + uSunCol * pow(max(dot(R, uSunDir), 0.), 60.) * 0.8 * (1. - uNight);
+    if (pat > 5.5 && pat < 6.5 && abs(n.y) < 0.9) {
+      // ламели «Эволюции»: белые полосы на каждом этаже с тёмными щелями
+      float sl = vUV.y / (vT.x * 0.5); float sw = fwidth(sl);
+      col *= mix(0.78, 0.45 + 0.55 * step(0.32, fract(sl)), clamp(1. - sw * 1.5, 0., 1.));
+    }
+    if (style < 24.5) emis = twPal(pal) * 0.8 * uNight;
+  } else if (abs(n.y) > 0.93 && (pat < 10.5 || pat > 11.5)) {
+    col = base * lightW * (0.84 + 0.26 * vnoise(vW.xz * 0.25));
+    if (style > 22.5) emis = twPal(pal) * 0.45 * uNight;
+  } else {
+    float fh = vT.x, mw = vT.y, sp = vT.z;
+    vec2 cell = pat > 10.5 && pat < 11.5 && abs(n.y) > 0.5 ? vW.xz / vec2(mw, fh) : vec2(vUV.x / mw, vUV.y / fh);
+    vec2 fw = fwidth(cell);
+    float aa = clamp(1. - max(fw.x, fw.y) * 1.4, 0., 1.);
+    vec2 id = floor(cell), fc = fract(cell);
+    float mf = clamp(0.12 / mw, 0.02, 0.2), mechN = 0., blk = 1., refK = 1.;
+    vec3 mullC = vec3(0.5, 0.53, 0.57), spC = base * 0.5;
+    if (pat < 0.5) { }
+    else if (pat < 1.5) { mf = 0.035; mullC = base * 0.8 + 0.05; spC = base * 0.3; }
+    else if (pat < 2.5) { mf = 0.09; mullC = vec3(0.30, 0.18, 0.11); spC = base * 0.6; }
+    else if (pat < 3.5) { spC = vec3(0.15, 0.17, 0.2); blk = 0.78 + 0.44 * hash12(floor(id / vec2(2., 3.)) + seed * 7.); }
+    else if (pat < 4.5) { mf = 0.2; mullC = vec3(0.70, 0.70, 0.68); mechN = 22.; spC = base * 0.7; }
+    else if (pat < 5.5) { mf = 0.1; mullC = vec3(0.86, 0.88, 0.9); }
+    else if (pat < 6.5) { mf = 0.015; mullC = base * 0.7; spC = base * 0.55; }
+    else if (pat < 7.5) { mf = 0.03; spC = base * 0.32; mechN = 9.; }
+    else if (pat < 8.5) { mf = 0.05; spC = base * 0.42; mechN = 14.; }
+    else if (pat < 9.5) { mf = 0.32; mullC = base * 1.15 + 0.05; spC = base; refK = 0.7; }
+    else if (pat < 10.5) { mf = 0.45; mullC = base; spC = base; refK = 0.55; }
+    else if (pat < 11.5) { mf = 0.05; mullC = vec3(0.85, 0.87, 0.88); spC = base; sp = 0.05; }
+    else if (pat < 12.5) { mf = 0.5; mullC = base; spC = base * 1.8; refK = 0.25; }
+    else { mf = 0.56; mullC = base * 1.05; spC = vec3(0.07, 0.07, 0.08); refK = 0.16; }
+    float mull = step(fc.x, mf * 0.5) + step(1. - mf * 0.5, fc.x);
+    float spd = step(fc.y, sp);
+    mull = mix(mf, mull, aa); spd = mix(sp, spd, aa);
+    float mech = 0.;
+    if (mechN > 0.) { float mc = vUV.y / (fh * mechN); float mk = step(fract(mc), 1.5 / mechN); mech = mix(1.5 / mechN, mk, clamp(1. - fwidth(mc) * mechN * 1.2, 0., 1.)); }
+    vec3 nn = n;
+    #ifdef HQ
+    nn = normalize(n + (vec3(hash12(id + seed * 17.), hash12(id * 1.3 + 5.1), hash12(id.yx + 3.7)) - 0.5) * 0.03 * aa);
+    #endif
+    vec3 R = reflect(-V, nn);
+    float fres = 0.04 + 0.96 * pow(1. - max(dot(V, nn), 0.), 5.);
+    float refl = mix(pat > 0.5 && pat < 2.5 ? 0.34 : 0.27, 1.0, fres) * refK;
+    vec3 env = twEnv(R, seed);
+    vec3 envT = env * mix(base * 1.9 + 0.06, vec3(1.), fres);
+    float spec = pow(max(dot(R, uSunDir), 0.), 320.) * 8. * (1. - uNight);
+    vec3 inside = base * 0.16 * (uSkyCol * 0.6 + uSunCol * 0.25);
+    #ifdef HQ
+    inside *= 0.65 + 0.7 * hash12(id * 0.37 + seed * 3.);
+    #endif
+    vec3 glass = (mix(inside, envT, refl) + uSunCol * spec * (0.5 + base)) * blk;
+    vec3 spandrel = spC * lightW * 0.55 + envT * refl * 0.6;
+    vec3 metal = mullC * lightW + env * 0.08;
+    col = mix(glass, spandrel, spd);
+    col = mix(col, metal, mull);
+    col = mix(col, vec3(0.05, 0.045, 0.04) * lightW + envT * 0.12, mech);
+    if (uNight > 0.001) {
+      // окна ночью: офисы горят группами, жилые — по квартирам и теплее
+      float grp = hash12(vec2(floor(id.x / 7.), id.y) + seed * 71.);
+      float rw = hash12(id + seed * 137.);
+      float on = step(0.6, mix(rw, grp, pat > 8.5 ? 0.35 : 0.88));
+      vec3 lc = pat > 8.5 ? mix(vec3(1.0, 0.7, 0.4), vec3(1.0, 0.86, 0.64), rw) : mix(vec3(0.8, 0.9, 1.0), vec3(1.0, 0.88, 0.68), step(0.72, rw));
+      float lit = on * (1. - step(fc.y, sp)) * (1. - step(fc.x, mf * 0.5) - step(1. - mf * 0.5, fc.x)) * (0.55 + 0.6 * hash12(id + 9.));
+      float aaG = clamp(1. - max(fw.x / 7., fw.y) * 1.4, 0., 1.);
+      lit = mix(mix(0.2 * (1. - sp) * (1. - mf), step(0.6, grp) * (1. - sp) * (1. - mf) * 0.55, aaG), lit, aa);
+      lc = mix(vec3(0.95, 0.88, 0.76), lc, aa);
+      emis = lc * lit * 0.45 * (1. - mech) * uNight;
+      if (style > 20.5 && style < 21.5) {
+        float lx = cell.x / 6.; float lw = fwidth(lx);
+        float line = mix(0.06, step(fract(lx), 0.06), clamp(1. - lw * 10., 0., 1.));
+        float wave = 0.5 + 0.5 * sin(vUV.y * 0.02 - uTime * 0.7 + seed * 6.);
+        emis += twPal(pal) * line * (0.6 + 0.9 * wave) * 3.0 * uNight;
+      } else if (style > 21.5 && style < 22.5) {
+        float ly = cell.y / 4.; float lw = fwidth(ly);
+        float line = mix(0.07, step(fract(ly), 0.07), clamp(1. - lw * 8., 0., 1.));
+        emis += twPal(pal) * line * 2.6 * uNight;
+      } else if (style > 22.5) {
+        float sc = 0.5 + 0.5 * sin(vUV.x * 0.09 + vUV.y * 0.06 - uTime * 1.2 + seed * 5.);
+        emis = twPal(pal) * (0.4 + 0.8 * sc) * uNight;
+      }
+    }
+    if (style > 22.5) { float sc = 0.5 + 0.5 * sin(vUV.x * 0.09 + vUV.y * 0.06 - uTime * 1.2 + seed * 5.); col = mix(col, base * 0.06 * lightW, 0.65) + twPal(pal) * (0.25 + 0.35 * sc) * (1. - uNight); }
+  }
+  col *= mix(0.6, 1.0, clamp(vUV.y / 12., 0., 1.));
+  col += landingLight(vW, n) * base * 1.5;
+  col += emis * uHdr;
+  col = pow(col, vec3(1. / 2.2));
+  gl_FragColor = vec4(applyFog(col, vW), 1.);
+}`;
+  /* материал стекла для мира: общие куски берём из шейдера домов (тот же туман и фары), иначе — свою копию */
+  function towerMaterial(world, q) {
+    let pre = TW_COMMON;
+    try {
+      const fs = world.bldMat && world.bldMat.fragmentShader, i = fs ? fs.indexOf('void main(') : -1;
+      if (i > 0) { const p = fs.slice(0, i); if (/applyFog\s*\(/.test(p) && /hash12\s*\(/.test(p) && /vnoise\s*\(/.test(p) && /landingLight\s*\(/.test(p) && /varying\s+vec3\s+vUV/.test(p)) pre = p; }
+    } catch (e) { pre = TW_COMMON; }
+    const m = new THREE.ShaderMaterial({ uniforms: world.U, vertexShader: TW_VS, fragmentShader: pre + TW_MAIN, extensions: { derivatives: true }, defines: q >= 1 ? { HQ: 1 } : {} });
+    m.side = THREE.DoubleSide;
+    return m;
+  }
 
   /* ---------- общие конструкторы ---------- */
 
@@ -807,46 +1115,367 @@
     },
   });
 
-  /* Москва-Сити */
-  function sailTower(k, R0, R1, H, rot, col, crown) {
-    const secs = [], n = k.q ? 16 : 8, np = k.q ? 18 : 12;
-    for (let i = 0; i <= n; i++) {
-      const f = i / n, R = lerp(R0, R1, Math.pow(f, 1.6)) * (1 + 0.05 * Math.sin(f * Math.PI));
-      secs.push({ y: H * f, pts: shape(np, (t) => R * (1 + 0.15 * Math.cos(3 * t)), rot) });
-    }
-    k.loft(secs, col, 8.3);
-    if (crown) k.loft([{ y: H, pts: shape(np, (t) => R1 * 0.7 * (1 + 0.15 * Math.cos(3 * t)), rot) }, { y: H + crown, pts: shape(np, (t) => R1 * 0.55 * (1 + 0.15 * Math.cos(3 * t)), rot) }], [0.75, 0.80, 0.86], 8.4);
+  /* ====================== Москва-Сити (ММДЦ) ======================
+     Контуры башен — из OpenStreetMap (ODbL), в метрах от точки LANDMARKS.moscow.city: x на восток, z на юг.
+     Высоты — ru/en Википедия («Московский международный деловой центр» и статьи о башнях), 2026:
+     «Восток» 374 м (95 эт.), «Запад» 243 м (62 эт.) — два изогнутых треугольника-«паруса» на общем стилобате;
+     «Меркурий» 338,8 м (75 эт.): медное стекло, уступы со скатами по северо-западному фасаду, медиафасад на 67–68 эт.;
+     ОКО: южная башня 354 м (85 эт.), северная 245 м (49 эт.); Neva Towers 345 м (79 эт.) и 302 м;
+     «Евразия» 309 м (70 эт.); «Город столиц»: «Москва» 301,6 м (шпиль 309,8), «Санкт-Петербург» 256,9 м — блоки со сдвигом;
+     «Империя» 238,6 м (60 эт., изогнутый верх); «Эволюция» 246 м, 55 эт., каждый этаж повёрнут на 3° (всего 156°);
+     «Башня на Набережной» 268/127/85 м; IQ-квартал 173/135/87 м; Северная башня 108 м (с фермами 132 м);
+     Capital Towers 3 × 295 м; «Башня 2000» 104 м и мост «Багратион» (1997, 214 м).
+     Дальняя версия — простые оболочки одним мешем; ближняя строится по одной башне за кадр, когда самолёт подлетает. */
+  const MCP = {
+    vostok: [[-39.2,-79.7],[-31.2,-69.6],[-23,-60.1],[-11.1,-49.4],[-1.4,-43],[10.6,-37.2],[18.1,-55.2],[22.4,-69.1],[23.2,-85.5],[22.9,-94.1],[21.8,-102.2],[18,-111.6],[2.1,-106.7],[-13,-100.6],[-26.5,-91.4]],
+    zapad: [[-75,0.2],[-60,-0.5],[-44.3,-2.9],[-31.1,-7.3],[-16.1,-14.1],[-24.7,-26.4],[-32,-35.5],[-40,-42.9],[-47.5,-47.8],[-63,-56.2],[-68.2,-45.1],[-72.6,-29.3],[-74,-15.8]],
+    merc75: [[62.4,-162.6],[86.2,-123.4],[98.6,-119.1],[122.4,-132.1],[124.6,-145],[101.4,-184],[87.9,-187.4],[66.5,-174.6]],
+    merc192: [[67,-163],[92.2,-121.4],[98.6,-119.1],[122.4,-132.1],[123.5,-138.5],[98.9,-180.6],[88.9,-183.4],[69.7,-171.8]],
+    merc296: [[71.6,-162.6],[104.9,-109],[112.2,-109.5],[123.6,-116],[127.8,-122.5],[96.8,-176.9],[89.3,-178.7],[73.3,-169.2]],
+    merc338: [[88.9,-134.8],[104.9,-109],[112.2,-109.5],[123.6,-116],[127.8,-122.5],[113.5,-147.6],[108.2,-150.3],[90.1,-139.8]],
+    merc79: [[104.9,-109],[110.8,-99.6],[125.1,-100.4],[133,-112.4],[127.8,-122.5]],
+    okoS: [[-256.7,-28.7],[-236.3,9.2],[-210.2,-6.5],[-223.7,-46.9]],
+    okoN: [[-239.9,-96.8],[-226.4,-55.8],[-166.2,-90],[-187.4,-126]],
+    neva1: [[-277.3,-239.8],[-273.1,-178.4],[-234.2,-181],[-238.4,-242.5]],
+    neva2: [[-179.1,-278.9],[-177.5,-247.5],[-131.8,-249.9],[-133.5,-281.3]],
+    eurasiaP: [[-183.2,50.3],[-175.6,60.4],[-163,69.2],[-149.4,71.1],[-120.9,28.7],[-128.7,18.2],[-142.8,9.9],[-156.4,7.7]],
+    capM: [[49.7,150.5],[61.7,170.3],[70.6,186.2],[98.4,168.2],[77.9,133.6]],
+    capP: [[20.9,193.7],[41.9,233.9],[75.3,216.6],[54.2,176.4]],
+    embC: [[-110,238.7],[-101.6,242.7],[-100,249.5],[-103.8,253.3],[-100.1,255.2],[-89.5,258],[-83.2,258.7],[-76.1,258.5],[-66,257],[-56.3,253.8],[-49.5,249.8],[-39.3,242],[-36.5,238.4],[-41.9,236.4],[-43,229.8],[-37.5,222.7],[-42.3,220],[-47.5,218.1],[-55.7,216.5],[-65,215.9],[-73,216.5],[-78,217.4],[-85.7,219.7],[-91.7,222.6],[-102.4,230.2],[-106.2,234]],
+    embB: [[-118.2,282.7],[-116.4,288.9],[-114.4,294],[-110.3,301.5],[-106.6,306.6],[-97.8,314.6],[-90.3,319.3],[-78.5,324.4],[-72,325.4],[-63.6,325.9],[-70.4,318.6],[-66.5,314.8],[-96.6,284.8],[-100.6,288.9],[-108.3,281.2]],
+    embA: [[-43.3,307.7],[-36.4,318.1],[-25.5,309.7],[-19.7,302.9],[-14.2,292.8],[-11.6,285.4],[-9.9,276.2],[-9.8,268.2],[-10.7,260],[-13,250.7],[-16.3,243.7],[-25.5,265.2],[-28.9,264],[-40.1,290],[-36.8,291.5]],
+    imperia: [[111.9,112.4],[136.3,151.8],[191.6,118],[167.3,78.6]],
+    iq1: [[-234,132.3],[-227.2,170.3],[-154.2,165.7],[-155.2,158],[-221.8,129.1]],
+    iq2: [[-183.8,117.8],[-183,134.4],[-154.7,146.1],[-119.4,144.1],[-125,112.9],[-172.4,114.9]],
+    iq3: [[-215.1,219.9],[-191.8,252.8],[-181.6,237.6],[-186.8,230.7],[-167.7,219.8],[-160.3,208.3],[-167.8,190.9]],
+    north: [[-349.4,-316],[-340.2,-199.6],[-294.8,-203],[-309.3,-379.7],[-326.6,-383.2],[-344.4,-316.3]],
+    t2000: [[498.7,320.8],[499.7,327.7],[502.6,334.1],[507.1,339.5],[512.9,343.5],[519.5,345.7],[526.6,346.2],[533.4,344.7],[539.7,341.4],[544.3,337.1],[547.7,331.9],[549.8,326],[550.4,319.8],[549.5,313.6],[547.1,307.8],[543.3,302.8],[538.5,298.8],[532.8,296.2],[526.6,294.9],[520.3,295.1],[514.5,296.8],[506.7,301.9],[502.3,307.4],[499.5,313.9]],
+    bagr: [[387.6,122.1],[411.8,157.4],[506.7,301.9],[511.8,298.1],[514.5,296.8],[520.3,295.1],[420.5,142],[400.7,113.7],[395.3,119.3]],
+    capT1: [[654.9,-249],[679.5,-224.6],[684.6,-233.8],[695.7,-240.7],[671.1,-265.1]],
+    capT2: [[652.3,-313.2],[676.7,-289],[681.5,-298.3],[693,-305.2],[667.5,-330.5],[661.6,-326.1],[657.3,-321.8],[654.2,-317.2]],
+    capT3: [[716,-218.8],[752.3,-182.9],[757.9,-192.6],[768.7,-199.3],[732.5,-235.2]],
+  };
+  const ROOFC = [0.40, 0.41, 0.43], WMET = [0.90, 0.91, 0.92];
+  const G = { fed: [0.36, 0.46, 0.57], merc: [0.80, 0.53, 0.37], oko: [0.30, 0.43, 0.57], neva: [0.50, 0.60, 0.68], eur: [0.42, 0.54, 0.63],
+    cap: [0.38, 0.49, 0.59], imp: [0.14, 0.34, 0.31], evo: [0.25, 0.30, 0.35], emb: [0.20, 0.31, 0.46], iq: [0.52, 0.62, 0.68], north: [0.33, 0.45, 0.54], ct: [0.55, 0.64, 0.70] };
+  /* контур сжимается к средней точке стороны: вдоль стороны в sA раз, поперёк — в sN раз (паруса «Федерации») */
+  const squeeze = (P, mid, al, sA, sN) => P.map((p) => { const x = p[0] - mid[0], z = p[1] - mid[1], a = x * al[0] + z * al[1], b = -x * al[1] + z * al[0]; return [mid[0] + al[0] * a * sA - al[1] * b * sN, mid[1] + al[1] * a * sA + al[0] * b * sN]; });
+  /* призма со скатной крышей: верх H у дальнего края, H − rh у края в сторону dir (плоские грани) */
+  function slopePrism(t, P, y0, H, rh, dir, col, style, roofCol, roofStyle) {
+    let mn = Infinity, mx = -Infinity; for (const p of P) { const s = p[0] * dir[0] + p[1] * dir[1]; mn = Math.min(mn, s); mx = Math.max(mx, s); }
+    const top = (p) => H - rh * (p[0] * dir[0] + p[1] * dir[1] - mn) / Math.max(1e-6, mx - mn);
+    const c = centerOf(P), aw = [c[0], (y0 + H) / 2, c[1]];
+    for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; t.quad([a[0], y0, a[1]], [b[0], y0, b[1]], [b[0], top(b), b[1]], [a[0], top(a), a[1]], col, style, aw); }
+    const tri = THREE.ShapeUtils.triangulateShape(P.map((p) => new THREE.Vector2(p[0], p[1])), []);
+    for (const q of tri) { const a = P[q[0]], b = P[q[1]], d = P[q[2]]; t.tri([a[0], top(a), a[1]], [b[0], top(b), b[1]], [d[0], top(d), d[1]], roofCol || col, roofStyle || style, [c[0], y0 - 50, c[1]]); }
   }
+  /* срезанные (s > 0) или вырезанные (notch) углы прямоугольного контура */
+  function cutCorners(P, s, notch) {
+    const out = [];
+    for (let i = 0; i < P.length; i++) {
+      const p = P[i], a = P[(i - 1 + P.length) % P.length], b = P[(i + 1) % P.length];
+      const la = Math.hypot(a[0] - p[0], a[1] - p[1]), lb = Math.hypot(b[0] - p[0], b[1] - p[1]);
+      const ua = [(a[0] - p[0]) / la, (a[1] - p[1]) / la], ub = [(b[0] - p[0]) / lb, (b[1] - p[1]) / lb];
+      if (notch) out.push([p[0] + ua[0] * s, p[1] + ua[1] * s], [p[0] + (ua[0] + ub[0]) * s, p[1] + (ua[1] + ub[1]) * s], [p[0] + ub[0] * s, p[1] + ub[1] * s]);
+      else out.push([p[0] + ua[0] * s, p[1] + ua[1] * s], [p[0] + ub[0] * s, p[1] + ub[1] * s]);
+    }
+    return out;
+  }
+  const bl = (t, x, y, z, ph) => t.light(x, y, z, RED, 4.5, 2 + (ph || 0));   // заградительный огонь, мигает
+  /* прямая призма с короной: стекло до H, сверху уменьшенный парапет-экран и техническая надстройка */
+  function towerP(t, P, H, col, fac, style, far, crown) {
+    t.fac(...fac);
+    if (far) { t.prismP(P, 0, H, col, style, ROOFC, 36); return; }
+    const pts = densify(P, 9);
+    t.prismP(pts, 0, H, col, style, null, 36);
+    t.cap(pts, H - 0.4, ROOFC, 0.5);
+    const cr = crown || 5;
+    t.skin([{ y: H - 0.4, pts: offsetPts(pts, -0.6) }, { y: H + cr, pts: offsetPts(pts, -0.6) }], col, style, 36);
+    t.cap(offsetPts(pts, -0.6), H + cr, ROOFC, 0.5);
+    const c = centerOf(P); t.fac(3.6, 2.4, 0.4, 0); t.prismP(rect(9, 7, 0, c[0], c[1]), H, H + cr + 3, [0.5, 0.52, 0.55], 25, ROOFC);
+  }
+
+  /* «Федерация»: башни-паруса сжимаются к внутренней стороне и вверху сходятся в узкий изогнутый гребень */
+  function mcFed(t, k, far) {
+    const sail = (P, a, b, H, s1, style, pal) => {
+      const pts = far ? P : densify(P, 4.5), N = far ? 8 : 30, mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2], L = Math.hypot(b[0] - a[0], b[1] - a[1]), al = [(b[0] - a[0]) / L, (b[1] - a[1]) / L];
+      const secs = [];
+      for (let i = 0; i <= N; i++) {
+        const f = i / N, u = Math.max(0, (f - 0.48) / 0.52), s = f <= 0.48 ? 1 - 0.05 * f : 0.976 * Math.sqrt(1 - u * u * (1 - s1 * s1));
+        secs.push({ y: H * f, pts: squeeze(pts, mid, al, 0.45 + 0.55 * s, s) });
+      }
+      t.fac(3.94, 1.5, 0.24, 1, pal); t.skin(secs, G.fed, style, 42, ROOFC);
+      return centerOf(secs[N].pts);
+    };
+    const v = sail(MCP.vostok, [-39.2, -79.7], [10.6, -37.2], 374, 0.18, 21, 0);
+    const w = sail(MCP.zapad, [-16.1, -14.1], [-63, -56.2], 243, 0.24, 22, 1);
+    if (!far) {
+      // шпиль-мачта и огни на гребнях
+      t.fac(3, 2, 0.3, 0); t.cyl(0.6, 0.25, 12, v[0], 374, v[1], WMET, 24, 6);
+      bl(k, v[0], 386, v[1], 0.1); bl(k, w[0], 244, w[1], 0.6);
+    } else { bl(k, v[0], 376, v[1], 0.1); bl(k, w[0], 244, w[1], 0.6); }
+  }
+
+  /* «Меркурий»: части с косыми крышами из OSM, скаты на северо-северо-запад; медиафасад на 67–68 этажах */
+  function mcMerc(t, k, far) {
+    const dir = [-0.515, -0.857];
+    t.fac(4.1, 1.5, 0.26, 2, 2);
+    for (const [P, H, rh] of [[MCP.merc75, 75, 54], [MCP.merc192, 192, 54], [MCP.merc296, 296, 54], [MCP.merc338, 338.8, 25], [MCP.merc79, 79, 20]]) slopePrism(t, offsetPts(P, -0.05 * H / 100), 0, H, rh, dir, G.merc, 20);
+    if (!far) {
+      t.fac(4.1, 1.5, 0.0, 2, 2);
+      t.skin([{ y: 297, pts: offsetPts(MCP.merc338, 0.35) }, { y: 305.5, pts: offsetPts(MCP.merc338, 0.35) }], [0.4, 0.3, 0.25], 23, 30);
+      // тёмные вертикальные шлицы на углах главного ствола
+      for (const p of MCP.merc192) k.box(1.2, 184, 1.2, p[0], 2, p[1], [0.22, 0.16, 0.12], 7.1);
+    }
+    bl(k, 117, 340, -124, 0.4);
+  }
+
+  /* ОКО: южная башня со срезанными углами и короной-экраном, северная — со скатом */
+  function mcOko(t, k, far) {
+    const S = cutCorners(MCP.okoS, 4.5);
+    t.fac(4.05, 1.5, 0.24, 8, 4);
+    t.prismP(far ? S : densify(S, 8), 0, 336, G.oko, 20, far ? ROOFC : null, 40);
+    const cS = centerOf(S);
+    if (far) t.prismP(offsetPts(S, -1.5), 336, 352, G.oko, 22, ROOFC, 40);
+    else {
+      t.cap(S, 336, ROOFC, 0.5);
+      const S2 = offsetPts(S, -1.2);
+      t.skin([{ y: 336, pts: S2 }, { y: 352, pts: S2 }], G.oko, 22, 40);
+      t.cap(offsetPts(S2, -2), 346, ROOFC, 0.5);
+      // белая рама короны
+      t.fac(3, 2, 0.3, 0, 4);
+      for (let i = 0; i < S2.length; i++) { const a = S2[i], b = S2[(i + 1) % S2.length]; t.beam([a[0], 353, a[1]], [b[0], 353, b[1]], 1.2, WMET, 24); t.beam([a[0], 336, a[1]], [a[0], 353, a[1]], 1.0, WMET, 24); }
+    }
+    bl(k, cS[0], 355, cS[1], 0.2);
+    t.fac(4.0, 1.5, 0.24, 8, 4);
+    if (far) t.prismP(MCP.okoN, 0, 245, G.oko, 20, ROOFC, 40);
+    else slopePrism(t, MCP.okoN, 0, 245, 14, [0.5, -0.866], G.oko, 20, ROOFC, 0.5);
+    const cN = centerOf(MCP.okoN); bl(k, cN[0], 246, cN[1], 0.7);
+  }
+
+  /* Neva Towers: прямоугольные башни с вырезанными углами, светлые простенки, тёмные технические этажи */
+  function mcNeva(t, k, far) {
+    for (const [P, H, ph] of [[MCP.neva2, 345, 0.3], [MCP.neva1, 302, 0.8]]) {
+      const N = cutCorners(P, 3.5, true);
+      towerP(t, N, H, G.neva, [4.37, 1.5, 0.22, 4, 0], 21, far, 7);
+      const c = centerOf(P); bl(k, c[0], H + 11, c[1], ph);
+    }
+  }
+
+  /* «Евразия»: многогранник со срезанными углами, косой верх с синей светодиодной кромкой */
+  function mcEur(t, k, far) {
+    const P = MCP.eurasiaP, dir = [0.6, 0.8];
+    t.fac(4.2, 1.6, 0.22, 5, 1);
+    t.prismP(far ? P : densify(P, 7), 0, 288, G.eur, 21, null, 50);
+    slopePrism(t, P, 288, 309, 21, dir, G.eur, 21, G.eur, 20);
+    if (!far) {
+      // кромка верха — светлая лента, ночью синяя
+      let mn = Infinity, mx = -Infinity; for (const p of P) { const s = p[0] * dir[0] + p[1] * dir[1]; mn = Math.min(mn, s); mx = Math.max(mx, s); }
+      const top = (p) => 309 - 21 * (p[0] * dir[0] + p[1] * dir[1] - mn) / (mx - mn) + 0.3;
+      t.fac(3, 2, 0.3, 0, 1);
+      for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length]; t.beam([a[0], top(a), a[1]], [b[0], top(b), b[1]], 0.9, WMET, 24); }
+    }
+    const c = centerOf(P); bl(k, c[0], 310, c[1], 0.5);
+  }
+
+  /* «Город столиц»: башни из блоков по 6 этажей, каждый сдвинут или повёрнут относительно нижнего */
+  function mcCap(t, k, far) {
+    const one = (P, H, nB, spiral, ph) => {
+      const c = centerOf(P);
+      t.fac(3.95, 1.5, 0.34, 3, 0);
+      if (far) { t.prismP(P, 0, H, G.cap, 21, ROOFC, 40); bl(k, c[0], H + 1, c[1], ph); return; }
+      // главные оси по самой длинной стороне
+      let bi = 0, bL = 0; for (let i = 0; i < P.length; i++) { const a = P[i], b = P[(i + 1) % P.length], L = Math.hypot(b[0] - a[0], b[1] - a[1]); if (L > bL) { bL = L; bi = i; } }
+      const a = P[bi], b = P[(bi + 1) % P.length], ux = [(b[0] - a[0]) / bL, (b[1] - a[1]) / bL];
+      let w0 = 0, w1 = 0, d0 = 0, d1 = 0; for (const p of P) { const x = (p[0] - c[0]) * ux[0] + (p[1] - c[1]) * ux[1], z = -(p[0] - c[0]) * ux[1] + (p[1] - c[1]) * ux[0]; w0 = Math.min(w0, x); w1 = Math.max(w1, x); d0 = Math.min(d0, z); d1 = Math.max(d1, z); }
+      const W = w1 - w0 - 2.4, D = d1 - d0 - 2.4, ang = Math.atan2(ux[1], ux[0]) / D2R, hB = H / nB;
+      const SH = [[1, 1], [-1, 1], [-1, -1], [1, -1]];
+      for (let i = 0; i < nB; i++) {
+        const s = i === 0 ? [0, 0] : SH[(i * (spiral ? 1 : 2)) % 4], r = spiral ? (i % 2 ? 1.6 : -1.6) : 0;
+        const ox = s[0] * 1.2, oz = s[1] * 1.2, cx = c[0] + ox * ux[0] - oz * ux[1], cz = c[1] + ox * ux[1] + oz * ux[0];
+        const R = rect(W, D, ang + r, cx, cz), y0 = i * hB, y1 = (i + 1) * hB - 0.6;
+        t.fac(3.95, 1.5, 0.34, 3, 0); t.skin([{ y: y0, pts: R }, { y: y1, pts: R }], G.cap, 21, 30);
+        t.cap(R, y1, ROOFC, 0.5); if (i) t.cap(R, y0, [0.3, 0.32, 0.35], 0.5, true);
+        // тёмный шов между блоками
+        const R2 = offsetPts(R, -1.2); t.fac(3, 3, 1, 0); t.skin([{ y: y1, pts: R2 }, { y: y1 + 0.6, pts: R2 }], [0.12, 0.13, 0.15], 25, 30);
+      }
+      return c;
+    };
+    const m = one(MCP.capM, 301.6, 13, true, 0.2), p = one(MCP.capP, 256.9, 11, false, 0.7);
+    if (!far) { t.fac(3, 2, 0.3, 0); t.cyl(0.9, 0.3, 9, m[0], 301, m[1], WMET, 25, 6); bl(k, m[0], 310.5, m[1], 0.2); bl(k, p[0], 258, p[1], 0.7); }
+  }
+
+  /* «Империя»: длинные стороны чуть выпуклые, верх — стрельчатая арка вдоль длинной оси, белые кромки */
+  function mcImp(t, k, far) {
+    const c = [151.8, 115.2], L = [0.857, -0.515], Wv = [0.530, 0.848], a = 32.5, hw = 23, H = 238.6, R = 65, y0 = H - Math.sqrt(R * R - a * a);
+    const m = far ? 4 : 12, sec = (l) => {
+      const pts = [];
+      for (let i = 0; i <= m; i++) { const x = -l + 2 * l * i / m, f = x / a; pts.push([x, hw + 3 * (1 - f * f)]); }
+      for (let i = 0; i <= m; i++) { const x = l - 2 * l * i / m, f = x / a; pts.push([x, -hw - 3 * (1 - f * f)]); }
+      return pts.map((p) => [c[0] + L[0] * p[0] + Wv[0] * p[1], c[1] + L[1] * p[0] + Wv[1] * p[1]]);
+    };
+    const secs = [{ y: 0, pts: sec(a) }, { y: y0, pts: sec(a) }], NA = far ? 4 : 12;
+    for (let i = 1; i <= NA; i++) { const h = (y0 < H ? (H - y0) : 1) * i / NA, l = Math.max(0.6, Math.sqrt(Math.max(0, R * R - h * h)) - a); secs.push({ y: y0 + h * (i === NA ? 0.995 : 1), pts: sec(l) }); }
+    t.fac(3.98, 1.5, 0.26, 7, 0); t.skin(secs, G.imp, 22, 38, ROOFC);
+    if (!far) {
+      t.fac(3, 2, 0.3, 0, 0);
+      for (const sg of [1, -1]) for (const sw of [1, -1]) {
+        const pts = []; for (let i = 0; i <= NA; i++) { const h = (H - y0) * i / NA, l = Math.max(0.6, Math.sqrt(Math.max(0, R * R - h * h)) - a); pts.push([c[0] + L[0] * l * sg + Wv[0] * (hw + 0.4) * sw, y0 + h, c[1] + L[1] * l * sg + Wv[1] * (hw + 0.4) * sw]); }
+        t.path(pts, 0.8, WMET, 24);
+      }
+    }
+    bl(k, c[0], H + 1, c[1], 0.9);
+  }
+
+  /* «Эволюция»: скруглённый квадрат 41 м, поворот 0,616° на метр высоты; две белые ленты из ламелей по углам и арки над крышей */
+  function mcEvo(t, k, far) {
+    const c = [252.5, 94.0], S = 41.3, r = 7, H = 246, N = far ? 12 : 48, seg = far ? 2 : 4;
+    const rot = (y) => 59.4 + 0.616 * y;
+    const secs = [];
+    for (let i = 0; i <= N; i++) { const y = H * i / N; secs.push({ y, pts: rrect(S, S, r, seg, rot(y), c[0], c[1]) }); }
+    t.fac(4.45, 1.5, 0.18, 6, 0); t.skin(secs, G.evo, 20, 40, ROOFC);
+    // ленты: углы 0 и 2 скруглённого квадрата, с заходом на стороны по 5 м
+    const ribbon = (ci, y, off) => {
+      const hw = S / 2 - r, cs = [[hw, hw, 0], [-hw, hw, 90], [-hw, -hw, 180], [hw, -hw, 270]][ci], pts = [];
+      const a0 = cs[2] * D2R, a1 = (cs[2] + 90) * D2R, R2 = r + off;
+      pts.push([cs[0] + Math.cos(a0) * R2 - Math.sin(a0) * -5.5, cs[1] + Math.sin(a0) * R2 + Math.cos(a0) * -5.5]);
+      for (let j = 0; j <= seg + 1; j++) { const a = a0 + (a1 - a0) * j / (seg + 1); pts.push([cs[0] + Math.cos(a) * R2, cs[1] + Math.sin(a) * R2]); }
+      pts.push([cs[0] + Math.cos(a1) * R2 + Math.sin(a1) * -5.5, cs[1] + Math.sin(a1) * R2 - Math.cos(a1) * -5.5]);
+      return rotPts(pts.map((p) => [p[0] + c[0], p[1] + c[1]]), rot(y), c);
+    };
+    t.fac(4.45, 1.5, 0.18, 6, 0);
+    for (const ci of [0, 2]) {
+      const rs = []; for (let i = 0; i <= N; i++) { const y = H * i / N; rs.push({ y, pts: ribbon(ci, y, 0.45) }); }
+      t.skin(rs, WMET, 24, 80, null, true);
+    }
+    if (!far) {
+      // арки лент над крышей: от угла 0 к углу 2 через центр
+      const hw = S / 2 - r + r * 0.7;
+      for (const d of [-3.5, 3.5]) {
+        const pts = []; for (let i = 0; i <= 12; i++) { const f = i / 12, x = hw - 2 * hw * f, z = hw - 2 * hw * f; const pr = rotPts([[x + d * 0.7, z - d * 0.7]], rot(H), [0, 0])[0]; pts.push([c[0] + pr[0], H + 13 * Math.sin(Math.PI * f), c[1] + pr[1]]); }
+        t.path(pts, 1.6, WMET, 24, 2.2);
+      }
+    }
+    bl(k, c[0], H + 14, c[1], 0.15);
+  }
+
+  /* «Башня на Набережной», IQ-квартал, Capital Towers — гладкие оболочки по контурам OSM с короной */
+  function mcEmb(t, k, far) {
+    towerP(t, MCP.embC, 268, G.emb, [4.4, 1.5, 0.22, 0, 1], 22, far, 8);
+    towerP(t, MCP.embB, 127, G.emb, [4.4, 1.5, 0.22, 0, 1], 20, far, 4);
+    towerP(t, MCP.embA, 85, G.emb, [4.4, 1.5, 0.22, 0, 1], 20, far, 4);
+    const c = centerOf(MCP.embC); bl(k, c[0], 280, c[1], 0.35);
+  }
+  function mcIq(t, k, far) {
+    towerP(t, MCP.iq1, 173, G.iq, [4.1, 1.5, 0.24, 5, 0], 20, far, 5);
+    towerP(t, MCP.iq2, 135, G.iq, [4.1, 1.5, 0.24, 5, 0], 20, far, 5);
+    towerP(t, MCP.iq3, 87, G.iq, [4.1, 1.5, 0.24, 5, 0], 20, far, 4);
+    const c = centerOf(MCP.iq1); bl(k, c[0], 182, c[1], 0.55);
+  }
+  function mcCt(t, k, far) {
+    let ph = 0;
+    for (const P of [MCP.capT1, MCP.capT2, MCP.capT3]) {
+      t.fac(4.1, 1.5, 0.22, 5, 0);
+      if (far) t.prismP(P, 0, 295, G.ct, 20, ROOFC, 40);
+      else {
+        const P2 = offsetPts(P, -2.2), P3 = offsetPts(P, -4.4);
+        t.prismP(P, 0, 270, G.ct, 20, ROOFC, 40); t.prismP(P2, 270, 284, G.ct, 20, ROOFC, 40); t.prismP(P3, 284, 295, G.ct, 22, ROOFC, 40);
+      }
+      const c = centerOf(P); bl(k, c[0], 296, c[1], ph += 0.3);
+    }
+  }
+  /* Северная башня: стеклянный куб 45 м и стальная рама-«портал» с фермами над крышей до 132 м */
+  function mcNorth(t, k, far) {
+    const P = [[-349.4, -316], [-346, -271.2], [-300.7, -275.1], [-304.4, -319.2]], H = 108;
+    t.fac(4, 1.5, 0.22, 0, 0); t.prismP(P, 0, H, G.north, 20, ROOFC, 30);
+    t.fac(3, 2, 0.3, 0, 0);
+    const Q = offsetPts(P, 0.6);
+    for (const p of Q) { t.box(2.6, 132 - H + 4, 2.6, p[0], H - 4, p[1], WMET, 25); if (!far) t.box(2.0, H - 4, 1.0, p[0], 0, p[1], WMET, 25); }
+    for (let i = 0; i < 4; i++) {
+      const a = Q[i], b = Q[(i + 1) % 4];
+      t.beam([a[0], 131, a[1]], [b[0], 131, b[1]], 2.2, WMET, 24); if (far) continue;
+      t.beam([a[0], 112, a[1]], [b[0], 112, b[1]], 1.4, WMET, 25);
+      for (let j = 0; j < 4; j++) { const f0 = j / 4, f1 = (j + 1) / 4, p0 = [lerp(a[0], b[0], f0), lerp(a[1], b[1], f0)], p1 = [lerp(a[0], b[0], f1), lerp(a[1], b[1], f1)]; t.beam([p0[0], 112, p0[1]], [p1[0], 131, p1[1]], 0.7, WMET, 25); t.beam([p1[0], 112, p1[1]], [p0[0], 131, p0[1]], 0.7, WMET, 25); }
+    }
+    const c = centerOf(P); bl(k, c[0], 133, c[1], 0.45);
+  }
+  /* стеклянные своды «Афимолл Сити» над овальным атриумом и круглым залом */
+  function mcAfi(t, k, far) {
+    const vault = (cx, cz, A, B, ang, y0, h) => {
+      const N = far ? 3 : 7, secs = [];
+      for (let i = 0; i <= N; i++) { const th = (i / N) * 82 * D2R; secs.push({ y: y0 + h * Math.sin(th), pts: rotPts(ngon(far ? 16 : 36, 1, 0, 0, 0, A * Math.cos(th), B * Math.cos(th)), ang, [0, 0]).map((p) => [p[0] + cx, p[1] + cz]) }); }
+      t.fac(2.2, 2.6, 0.06, 11, 5); t.skin(secs, [0.50, 0.66, 0.70], 20, 60, [0.5, 0.66, 0.7]);
+    };
+    vault(80, 31, 74, 38, -31, 19.2, 9);
+    vault(-42, 102, 30, 30, 0, 19.2, 10);
+  }
+
   MODELS.moscow.push({
-    id: 'city', lm: 'city', rot: 0,
-    clear: [{ x: 2, z: -78, r: 38 }, { x: -48, z: -26, r: 34 }, { x: 109, z: -129, r: 24 }, { x: 252, z: 94, r: 34 }],
-    col: [{ r: 33, top: 374, x: 2, z: -78 }, { r: 29, top: 243, x: -48, z: -26 }, { w: 42, d: 42, top: 338, x: 109, z: -129, rot: 58 }, { r: 30, top: 246, x: 252, z: 94 }],
-    build(k) {
-      // «Федерация»: башни «Восток» и «Запад» — два стеклянных паруса
-      k.box(120, 22, 70, -22, 0, -52, [0.55, 0.62, 0.70], 8.1, 28);
-      k.place(k.ox + 2, k.oz - 78, 0); sailTower(k, 33, 24, 360, 20, [0.42, 0.60, 0.80], 14);
-      k.light(0, 376, 0, RED, 5); k.light(0, 376, 0, WHITE, 5, 2.2);
-      k.place(k.ox - 50, k.oz + 52, 0); sailTower(k, 30, 23, 235, 200, [0.45, 0.63, 0.82], 8);
-      k.light(0, 245, 0, RED, 4);
-      // «Меркурий»: медно-золотое стекло, наклонные уступы
-      k.place(k.ox + 157, k.oz - 103, 58);
-      const cu = [0.86, 0.47, 0.20];
-      k.loft([{ y: 0, pts: rect(40, 41) }, { y: 190, pts: rect(40, 41) }, { y: 226, pts: rect(40, 33, 0, 0, -4) }, { y: 226.1, pts: rect(40, 33, 0, 0, -4) }, { y: 268, pts: rect(38, 27, 0, 0, -7) }, { y: 304, pts: rect(34, 22, 0, 0, -9.5) }, { y: 338, pts: rect(28, 17, 0, 0, -12) }], cu, 8.5);
-      for (const y of [190, 226, 268, 304]) k.box(41.5, 1.6, 42, 0, y, 0, [0.95, 0.60, 0.28], 6.4);
-      k.light(0, 340, -12, RED, 4.5);
-      // «Эволюция»: закрученная спираль
-      k.place(k.ox + 143, k.oz + 223, 0);
-      const secs = [], n = k.q ? 44 : 20;
-      for (let i = 0; i <= n; i++) { const f = i / n; secs.push({ y: 20 + 216 * f, pts: rect(44, 44, 20 + f * 150) }); }
-      k.box(70, 20, 70, 0, 0, 0, [0.82, 0.84, 0.86], 8.1, 20);
-      k.loft(secs, [0.68, 0.80, 0.90], 8.6);
-      // белые ленты по углам
-      for (let c = 0; c < 4; c++) { const pts = secs.map((s) => [s.pts[c][0] * 1.012, s.y, s.pts[c][1] * 1.012]); k.path(pts, 2.2, [0.95, 0.95, 0.96], 6.1); }
-      k.path([[-20, 236, 0], [-12, 244, 0], [0, 247, 0], [12, 244, 0], [20, 236, 0]], 2.4, [0.95, 0.95, 0.96], 6.1);
-      k.path([[0, 236, -20], [0, 244, -12], [0, 247, 0], [0, 244, 12], [0, 236, 20]], 2.4, [0.95, 0.95, 0.96], 6.1);
-      k.light(0, 249, 0, RED, 4);
-    },
+    id: 'mcity', lm: 'city', rot: 0, glass: true, near: 2300,
+    clear: [{ x: -3, z: -76, r: 16, minTop: 100 }, { x: -48, z: -26, r: 15, minTop: 100 }, { x: 102, z: -142, r: 17, minTop: 60 }, { x: 119, z: -111, r: 7, minTop: 60 },
+      { x: -232, z: -18, r: 13, minTop: 60 }, { x: -205, z: -92, r: 14, minTop: 60 }, { x: -153, z: -268, r: 14, minTop: 100 }, { x: -253, z: -217, r: 14, minTop: 100 },
+      { x: -155, z: 41, r: 16, minTop: 100 }, { x: 72, z: 162, r: 13, minTop: 100 }, { x: 51, z: 202, r: 13, minTop: 100 }, { x: 152, z: 115, r: 15, minTop: 100 },
+      { x: 252.5, z: 94, r: 10, minTop: 25 }, { x: -71, z: 238, r: 14, minTop: 60 }, { x: -92, z: 306, r: 10, minTop: 60 }, { x: -23, z: 282, r: 10, minTop: 60 },
+      { x: -198, z: 151, r: 12, minTop: 60 }, { x: -156, z: 128, r: 12, minTop: 60 }, { x: -182, z: 223, r: 10, minTop: 60 }, { x: -325, z: -295, r: 10, minTop: 60 },
+      { x: 668, z: -313, r: 10, minTop: 100 }, { x: 677, z: -243, r: 10, minTop: 100 }, { x: 744, z: -206, r: 12, minTop: 100 }, { x: 80, z: 31, r: 10, minTop: 22 }, { x: -42, z: 102, r: 8, minTop: 22 }],
+    col: [{ r: 30, top: 386, x: -1, z: -76 }, { r: 26, top: 244, x: -48, z: -26 }, { r: 28, top: 340, x: 100, z: -145 }, { r: 22, top: 356, x: -233, z: -18 }, { w: 69, d: 42, top: 246, x: -203, z: -91, rot: 60 },
+      { r: 22, top: 352, x: -155, z: -265 }, { r: 30, top: 309, x: -256, z: -210 }, { r: 30, top: 310, x: -152, z: 39 }, { r: 24, top: 310, x: 72, z: 160 }, { r: 26, top: 258, x: 48, z: 205 },
+      { w: 65, d: 52, top: 240, x: 152, z: 115, rot: 59 }, { r: 24, top: 260, x: 252.5, z: 94 }, { r: 32, top: 276, x: -72, z: 237 }, { r: 30, top: 175, x: -195, z: 150 }, { r: 24, top: 136, x: -152, z: 130 },
+      { w: 46, d: 46, top: 133, x: -325, z: -295, rot: 5 }, { r: 20, top: 296, x: 676, z: -246 }, { r: 20, top: 296, x: 672, z: -309 }, { r: 24, top: 296, x: 742, z: -209 }],
+    far(k, c) { const t = c.tk(); for (const f of [mcFed, mcMerc, mcOko, mcNeva, mcEur, mcCap, mcImp, mcEvo, mcEmb, mcIq, mcCt, mcNorth, mcAfi]) f(t, k, true); },
+    parts: [mcFed, mcMerc, mcOko, mcNeva, mcEur, mcCap, mcImp, mcEvo, mcEmb, mcIq, mcCt, mcNorth, mcAfi].map((f) => (k, c) => f(c.tk(), k, false)),
   });
+
+  /* «Башня 2000» и мост «Багратион»: двухэтажная галерея 214 м — внизу магазины, вверху стеклянный свод и белые фермы.
+     Ось моста — X модели (пеленг 147°), середина — 455 м к востоку и 207 м к югу от точки «Москва-Сити». */
+  MODELS.moscow.push({
+    id: 'bagration', lm: 'city', off: [455, 207], rot: 57, glass: true, near: 1600,
+    bridge: { half: 115, cross: 14 }, clear: [{ x: 70, z: 113, r: 12, minTop: 60 }],
+    col: [{ w: 216, d: 11, top: 24, min: 9 }, { r: 26, top: 106, x: 133, z: 3 }],
+    far(k, c) { mcBagr(c.tk(), k, true); },
+    parts: [(k, c) => mcBagr(c.tk(), k, false, 1), (k, c) => mcBagr(c.tk(), k, false, 2)],
+  });
+  function mcBagr(t, k, far, part) {
+    const L = 214, hw = 4.6, y0 = 10.5, y1 = 16.5, y2 = 23;
+    if (part !== 2) {
+    // нижняя галерея: белые стены с лентой окон
+    t.fac(3.0, 1.8, 0.45, 0, 5); t.skin([{ y: y0, pts: rect(L, hw * 2) }, { y: y1, pts: rect(L, hw * 2) }], [0.62, 0.72, 0.78], 20, 30);
+    t.cap(rect(L, hw * 2), y0, [0.85, 0.85, 0.83], 0.5, true);
+    k.box(L + 1, 0.9, hw * 2 + 1.2, 0, y1 - 0.2, 0, [0.92, 0.92, 0.9], 5.1);
+    // верхний свод: стекло полуцилиндром
+    const N = far ? 3 : 8, secsV = [];
+    for (let i = 0; i <= N; i++) { const a = Math.PI * i / N; secsV.push([hw * Math.cos(a), y1 + 0.7 + (y2 - y1 - 0.7) * Math.sin(a)]); }
+    for (let i = 0; i < N; i++) {
+      const p0 = secsV[i], p1 = secsV[i + 1];
+      t.fac(2.2, 2.4, 0.05, 11, 0); t.quad([-L / 2, p0[1], p0[0]], [L / 2, p0[1], p0[0]], [L / 2, p1[1], p1[0]], [-L / 2, p1[1], p1[0]], [0.55, 0.70, 0.76], 20, [0, y1, 0]);
+    }
+    // опоры в реке и на берегах
+    for (const x of [-L / 2 + 6, -38, 38, L / 2 - 8]) { k.box(3, y0, 6, x, 0, 0, [0.88, 0.88, 0.86], 5.1); if (!far) for (const s of [-1, 1]) k.beam([x, 0, s * 1.5], [x + s * 0, y0, s * hw], 1.1, [0.9, 0.9, 0.88], 5.1); }
+    if (!far) {
+      // белые фермы по бокам верхнего свода и арки-рёбра
+      for (const s of [-1, 1]) {
+        k.box(L, 0.7, 0.5, 0, y2 - 0.6, s * (hw + 0.3), WMET, 5.1);
+        for (let i = 0; i < 36; i++) { const x0 = -L / 2 + i * L / 36, x1 = x0 + L / 36; k.beam([x0, y1 + 0.6, s * (hw + 0.3)], [x1, y2 - 0.4, s * (hw + 0.3)], 0.35, WMET, 5.1); k.beam([x1, y1 + 0.6, s * (hw + 0.3)], [x1, y2 - 0.4, s * (hw + 0.3)], 0.35, WMET, 5.1); }
+      }
+      for (let i = 0; i <= 18; i++) { const x = -L / 2 + i * L / 18; const pts = secsV.map((p) => [x, p[1] + 0.25, p[0] * 1.04]); k.path(pts, 0.4, WMET, 5.1); }
+      for (let i = 0; i < 10; i++) k.light(-L / 2 + 10 + i * 21.5, y2 + 0.5, 0, WARM, 2.2);
+    }
+    }
+    if (part !== 1) {
+    // «Башня 2000»: круглая, бежевый бетон с окнами и синяя стеклянная полоса к реке
+    const P = MCP.t2000.map((p) => { const x = p[0] - 455, z = p[1] - 207, a = 57 * D2R; return [x * Math.cos(a) + z * Math.sin(a), -x * Math.sin(a) + z * Math.cos(a)]; });
+    const c = centerOf(P);
+    t.fac(3.06, 3.0, 0.45, 10, 0); t.prismP(far ? P : densify(P, 5), 0, 104, [0.82, 0.76, 0.64], 20, ROOFC, 30);
+    if (!far) {
+      const band = P.filter((p) => (p[0] - c[0]) * -1 + (p[1] - c[1]) * 0 > 18).sort((a, b) => Math.atan2(a[1] - c[1], c[0] - a[0]) - Math.atan2(b[1] - c[1], c[0] - b[0]));
+      // полоса к мосту (на запад по оси модели): открытая оболочка на 0,5 м снаружи
+      const sec = band.map((p) => { const dx = p[0] - c[0], dz = p[1] - c[1], l = Math.hypot(dx, dz); return [p[0] + dx / l * 0.5, p[1] + dz / l * 0.5]; });
+      if (sec.length > 1) { t.fac(3.06, 1.5, 0.2, 0, 1); t.skin([{ y: 6, pts: sec }, { y: 101, pts: sec }], [0.16, 0.30, 0.55], 20, 60, null, true); }
+      t.fac(3, 2, 0.3, 0); t.cyl(9, 9, 1.4, c[0], 104, c[1], WMET, 25, 20);
+    }
+    bl(k, c[0], 107, c[1], 0.5);
+    }
+  }
 
   MODELS.moscow.push({
     id: 'luzhniki', lm: 'luzhniki', off: [0, 11], rot: 46, clear: 40,
@@ -2638,6 +3267,382 @@
     },
   });
 
+  const WP_RINGS = [[[-144.4,-7.4],[-120.7,23.4],[-102.1,9.7],[-97.1,16.4],[-99.8,18.4],[-89.9,32.0],[-87.2,30.0],[-75.5,45.9],[-80.9,49.9],[-75.7,56.6],[-70.6,52.6],[-58.8,68.6],[-61.5,70.6],[-51.1,84.7],[-48.4,82.7],[-43.0,90.2],[-61.0,103.3],[-42.2,128.9],[-29.9,120.0],[-27.1,123.8],[-14.4,114.6],[-10.5,120.0],[-4.5,115.6],[-8.4,110.3],[4.6,100.9],[1.8,97.1],[12.5,89.4],[17.2,95.7],[79.0,51.0],[74.1,44.3],[83.7,37.4],[86.1,40.6],[99.7,30.7],[103.6,36.0],[109.0,32.0],[105.1,26.7],[117.9,17.5],[115.5,14.3],[132.1,2.3],[128.4,-2.8],[134.0,-6.9],[112.4,-36.3],[108.1,-33.1],[103.8,-38.9],[74.0,-17.3],[62.0,-33.8],[95.7,-58.2],[80.9,-78.3],[46.0,-53.0],[33.9,-69.5],[63.9,-91.2],[59.5,-97.1],[65.3,-101.3],[43.3,-131.2],[37.3,-126.9],[31.8,-134.4],[-16.2,-99.6],[-12.6,-94.8],[-45.3,-71.1],[-48.2,-75.1],[-66.4,-62.0],[-63.5,-57.9],[-96.2,-34.3],[-100.0,-39.6]],[[-115.7,-1.2],[-98.3,-14.1],[-92.9,-7.0],[-110.3,5.9]],[[-71.1,-1.2],[-58.7,-10.1],[-68.5,-23.5],[-47.6,-38.6],[-40.1,-28.2],[-24.0,-39.8],[-31.4,-49.9],[-10.2,-65.2],[-1.0,-52.6],[11.9,-61.9],[19.4,-51.6],[13.0,-47.1],[44.7,-3.7],[51.4,-8.5],[59.1,2.1],[46.7,11.0],[62.9,33.1],[4.0,75.5],[-11.9,53.8],[-24.4,62.7]],[[-34.5,86.2],[-21.9,77.1],[-16.1,84.9],[-28.7,94.1]],[[12.2,-102.5],[33.8,-118.0],[48.3,-98.1],[26.7,-82.6]],[[67.3,8.3],[77.3,1.2],[87.9,15.9],[77.8,23.0]],[[87.4,-6.4],[102.6,-17.2],[113.5,-1.9],[98.3,8.8]]];
+  const SHIB_P = {"s109":[[-193.8,-23.7],[-190.4,-22.0],[-193.0,-17.1],[-183.4,-1.7],[-180.3,4.6],[-177.6,12.4],[-133.2,-1.6],[-133.7,-2.9],[-131.3,-5.6],[-130.8,-8.9],[-132.6,-12.1],[-135.1,-13.7],[-134.2,-15.9],[-140.4,-18.8],[-148.3,-13.0],[-159.3,-26.1],[-158.9,-27.2],[-182.9,-38.4],[-185.0,-37.4],[-188.8,-29.2],[-190.8,-30.2]],"qf":[[-35.1,-44.8],[-21.5,-31.5],[-15.6,-30.8],[-3.8,-33.1],[0.2,-49.6],[-29.7,-58.1]],"mag":[[20.7,-21.5],[27.7,-12.4],[44.9,-11.5],[44.9,-28.9],[47.2,-64.0],[37.5,-65.8],[38.9,-70.7],[31.2,-72.3]],"eki":[[-72.2,26.0],[-72.1,34.3],[-57.1,55.3],[-47.9,53.5],[-41.2,19.9],[-51.2,7.9],[-68.3,7.3]],"dkb":[[-99.7,-23.8],[-75.9,-21.4],[-73.2,-49.2],[-94.2,-52.0]]};
+  const ROCK_P = [[10.0,[[-107.5,-33.7],[-90.1,-24.1],[-92.2,-20.2],[30.7,48.7],[36.5,37.8],[38.1,38.7],[53.9,10.7],[52.3,9.8],[58.5,-1.3],[-63.4,-69.5],[-66.8,-63.8],[-85.0,-73.8]]],[20.0,[[-85.1,-21.3],[21.3,38.4],[25.2,31.1],[-34.0,-1.5],[-31.1,-6.8],[-46.4,-15.2],[-37.0,-31.9],[-21.7,-23.5],[-18.8,-28.7],[40.4,3.9],[44.8,-3.9],[-61.8,-62.9]]],[40.0,[[-85.1,-21.3],[0.0,26.4],[4.0,19.4],[-34.0,-1.5],[-31.1,-6.8],[-46.4,-15.2],[-37.0,-31.9],[-21.7,-23.5],[-18.8,-28.7],[19.2,-7.7],[23.6,-15.6],[-61.8,-62.9]]],[43.0,[[-85.1,-21.3],[-22.1,14.0],[-18.3,7.1],[-34.0,-1.5],[-31.1,-6.8],[-46.4,-15.2],[-37.0,-31.9],[-21.7,-23.5],[-18.8,-28.7],[-3.1,-20.0],[1.3,-27.9],[-61.8,-62.9]]],[45.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[34.3,36.1],[37.2,30.9],[41.4,33.1],[50.8,16.4],[46.6,14.1],[49.5,8.9],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[125.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[30.3,33.8],[33.2,28.6],[41.4,33.1],[50.8,16.4],[42.5,11.9],[45.5,6.7],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[133.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[25.2,31.1],[28.2,25.9],[41.4,33.1],[50.8,16.4],[37.5,9.1],[40.4,3.9],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[175.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[25.2,31.1],[28.2,25.9],[39.2,32.0],[48.6,15.3],[37.5,9.1],[40.4,3.9],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[190.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[19.1,27.7],[22.0,22.5],[39.2,32.0],[48.6,15.3],[31.3,5.7],[34.2,0.5],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[220.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[19.1,27.7],[22.0,22.5],[37.2,30.9],[46.6,14.1],[31.3,5.7],[34.2,0.5],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[235.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[11.8,23.7],[14.8,18.5],[37.2,30.9],[46.6,14.1],[24.2,1.8],[27.1,-3.4],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[245.0,[[-46.4,-15.2],[-31.1,-6.8],[-34.0,-1.5],[11.8,23.7],[14.8,18.5],[33.2,28.6],[42.5,11.9],[24.2,1.8],[27.1,-3.4],[-18.8,-28.7],[-21.7,-23.5],[-37.0,-31.9]]],[260.0,[[-28.4,-5.3],[33.2,28.6],[42.5,11.9],[-19.0,-22.0]]]];
+  const ZAR_P = [[-5.1,-48.2],[18.3,51.0],[19.7,53.4],[22.0,54.7],[26.1,54.6],[28.3,53.1],[29.7,50.8],[82.1,-65.5],[76.4,-67.9],[29.1,37.2],[27.2,38.0],[21.7,37.4],[20.8,35.9],[1.4,-49.9]];
+  const FLAT_P = [[-24.7,16.5],[-23.4,18.5],[-2.4,30.0],[-0.4,29.5],[0.6,28.2],[6.4,-25.9],[5.9,-27.8],[3.6,-29.6],[1.1,-29.6],[-0.6,-28.5],[-24.7,14.6]];
+
+  /* ====================== ДОБАВЛЕНО: ГУМ, «Солнце Москвы», Парящий мост, Зимний дворец, Флэтайрон, Рокфеллер-центр, Сибуя ======================
+     Контуры — из OpenStreetMap (ODbL), в метрах от точки модели: x на восток, z на юг (если rot: 0).
+     Повторяющиеся детали (окна, колонны, статуи, рёбра сводов) — экземплярами (c.inst), подробная версия — только вблизи. */
+  /* плоская крышка контура для Kit (нормаль вверх или вниз) */
+  function capK(k, P, y, col, style, down) {
+    const tri = THREE.ShapeUtils.triangulateShape(P.map((p) => new THREE.Vector2(p[0], p[1])), []);
+    for (const t of tri) { const a = P[t[0]], b = P[t[1]], c = P[t[2]]; k.tri([a[0], y, a[1]], [b[0], y, b[1]], [c[0], y, c[1]], col, style, [a[0], y + (down ? 10 : -10), a[1]]); }
+  }
+  /* обход сторон контура: f(ax, az, ux, uz, nx, nz, L) — u вдоль стороны, n наружу */
+  function edgesOf(P, f, minL) {
+    let A = 0; for (let j = 0; j < P.length; j++) { const a = P[j], b = P[(j + 1) % P.length]; A += a[0] * b[1] - b[0] * a[1]; }
+    const sg = A > 0 ? 1 : -1;
+    for (let j = 0; j < P.length; j++) {
+      const a = P[j], b = P[(j + 1) % P.length], dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz);
+      if (L < (minL || 0.5)) continue;
+      f(a[0], a[1], dx / L, dz / L, sg * dz / L, -sg * dx / L, L, j);
+    }
+  }
+  /* пояс вдоль контура: стенка на d наружу от P между y0 и y1 и полка сверху */
+  function bandK(k, P, d, y0, y1, col, style) {
+    edgesOf(P, (ax, az, ux, uz, nx, nz, L) => {
+      const a0 = [ax + nx * d, az + nz * d], b0 = [ax + ux * L + nx * d, az + uz * L + nz * d], ins = [ax + ux * L / 2 - nx * 2, az + uz * L / 2 - nz * 2];
+      k.quad([a0[0], y0, a0[1]], [b0[0], y0, b0[1]], [b0[0], y1, b0[1]], [a0[0], y1, a0[1]], col, style, [ins[0], (y0 + y1) / 2, ins[1]]);
+      k.quad([ax, y1, az], [ax + ux * L, y1, az + uz * L], [b0[0], y1, b0[1]], [a0[0], y1, a0[1]], col, style, [ins[0], y1 - 5, ins[1]]);
+      k.quad([ax, y0, az], [ax + ux * L, y0, az + uz * L], [b0[0], y0, b0[1]], [a0[0], y0, a0[1]], col, style, [ins[0], y0 + 5, ins[1]]);
+    }, 0.4);
+  }
+  /* матрица экземпляра: точка (x, y, z), «лицо» детали (+Z) смотрит по (nx, nz) */
+  const M4 = (x, y, z, nx, nz, s) => { const m = new THREE.Matrix4().makeRotationY(Math.atan2(nx, nz)); if (s) m.scale(new THREE.Vector3(s, s, s)); return m.setPosition(x, y, z); };
+  /* контур арочного окна шириной w и высотой h (полукруг сверху) */
+  const archO = (w, h, seg) => { const r = w / 2, o = [[-r, 0], [r, 0]]; const n = seg || 4; for (let i = 0; i <= n; i++) { const a = i / n * Math.PI; o.push([Math.cos(a) * r, h - r + Math.sin(a) * r]); } return o; };
+  const kitOf = (c, fn) => { const g = c.part(); fn(g); return g; };
+
+  /* ---------- ГУМ ----------
+     Верхние торговые ряды, 1890–1893, арх. А. Н. Померанцев, перекрытия — В. Г. Шухов. Фасад на Красную площадь около 242 м,
+     три продольные «линии» под стеклянными сводами, поперечные переходы, в центре — стеклянный купол над фонтаном. Над главным
+     входом — две башни с шатрами; на углах и у боковых входов — павильоны с шатровыми кровлями; ночью контуры в гирляндах.
+     Источник: ru.wikipedia.org/wiki/ГУМ, gum.ru. Контур OpenStreetMap: 258 × 88 м (в модели), ось 131,4°, фасад смотрит на юго-запад. */
+  const GUM_W = [0.80, 0.75, 0.64], GUM_R = [0.43, 0.50, 0.47], GUM_G = [0.60, 0.70, 0.74], GUM_L = [1, 0.88, 0.62];
+  const GUM_PAV = [[0, 34, 3, 24], [-66, 20, 1.5, 22.5], [66, 20, 1.5, 22.5], [-119, 20, 1.5, 22.5], [119, 20, 1.5, 22.5]];
+  const gumOut = (x) => { for (const p of GUM_PAV) if (Math.abs(x - p[0]) < p[1] / 2) return p[2]; return 0; };
+  function gumTowers(k, far) {
+    for (const sz of [-1]) {
+      const z0 = sz * 44;
+      for (const sx of [-1, 1]) {
+        const x = sx * 11.5, z = z0 + sz * 1.0;
+        k.box(6, 34, 6, x, 0, z, GUM_W, 5.2);
+        k.box(6.8, 1, 6.8, x, 33, z, [0.92, 0.90, 0.84], 5.3);
+        k.prism(8, 3.6, 0.35, 11, x, 34, z, GUM_R, 0.5, 22.5);      // шатёр
+        k.cyl(0.12, 0.12, 4, x, 45, z, GOLD, 7.4, 4);
+        if (!far) { k.sphere(0.45, x, 45.3, z, GOLD, 7.4, 1, 1, 1, 6); k.box(0.1, 1.2, 1.8, x, 47.2, z, [0.9, 0.15, 0.1], 5.2); }
+      }
+      // центральный щипец-кокошник над главным входом
+      k.extrude([[-9, 0], [9, 0], [9, 2.4], [5, 4.6], [0, 8], [-5, 4.6], [-9, 2.4]], null, 1.4, GUM_W, 5.2, k._mat(0, 24, z0 + sz * 2.3));
+      k.prism(4, 12, 0.6, 7, 0, 24, z0 + sz * 2.3 + 8, GUM_R, 0.5, 45);
+    }
+  }
+  function gumCore(k, far) {
+    const L = 258, H = 19;
+    // ряды: наружные по 15 м, внутренние по 12,5 м; между ними три «линии» по 11 м
+    for (const r of [[-44, -29, H], [-18, -5.5, 17], [5.5, 18, 17], [29, 44, H]]) {
+      const d = r[1] - r[0], zc = (r[0] + r[1]) / 2;
+      k.box(L, r[2], d, 0, 0, zc, GUM_W, 5.1);
+      gable(k, d, 3.4, L, 0, r[2], zc, GUM_R, 0.5, 90);
+    }
+    for (const sx of [-1, 1]) k.box(1.2, H, 88, sx * (L / 2 - 0.6), 0, 0, GUM_W, 5.1);
+    // поперечные корпуса-перемычки между рядами (через линии, кроме мест сводов)
+    for (const x of [-96, -33, 33, 96]) for (const zc of [-23.5, 23.5, 0]) k.box(10, 16, 11, x, 0, zc, GUM_W, 5.1);
+    // павильоны выступают из фасада (обе длинные стороны)
+    for (const p of GUM_PAV) for (const sz of [-1, 1]) {
+      const z0 = sz * 44;
+      k.box(p[1], p[3], 10 + p[2], p[0], 0, z0 + sz * (p[2] / 2 - 5), GUM_W, 5.2);
+      if (p[0] !== 0 || sz > 0) k.prism(4, p[1] * 0.72, 0.6, p[1] * 0.38, p[0], p[3], z0 + sz * (p[2] - 8), GUM_R, 0.5, 45);
+    }
+    gumTowers(k, far);
+    // стеклянные своды линий (дальняя версия — без рёбер)
+    for (const zc of [-23.5, 0, 23.5]) k.add(new THREE.CylinderGeometry(5.5, 5.5, L - 2.4, far ? 6 : 10, 1, true, 0, Math.PI), GUM_G, 8.3, k._mat(0, 16.5, zc, 0, 0, Math.PI / 2));
+    for (const x of [0, -62, 62]) k.add(new THREE.CylinderGeometry(4.6, 4.6, 58, far ? 6 : 10, 1, true, 0, Math.PI), GUM_G, 8.3, k._mat(x, 17.2, 0, 90, 0, Math.PI / 2));
+    k.prism(8, 8.6, 8.6, 3.4, 0, 17, 0, GUM_W, 5.2, 22.5);
+    k.dome(8.2, 6.5, 0, 20.4, 0, GUM_G, 8.3, far ? 8 : 14);
+    k.cyl(0.9, 0.9, 2.4, 0, 26.6, 0, GUM_W, 5.2, 8); k.cyl(0.08, 0.08, 2.4, 0, 29, 0, GOLD, 7.4, 4);
+  }
+  function gumFacade(k, c) {
+    const L = 258, B = 4.3, n = Math.floor((L - 4) / B), x0 = -(n - 1) * B / 2;
+    const pos = [[], [], []];   // этажи: арки первого этажа, арки второго, прямоугольные третьего
+    const put = (x, z, nx, nz, skip0) => { if (!skip0) pos[0].push(M4(x, 1.0, z, nx, nz)); pos[1].push(M4(x, 8.4, z, nx, nz)); pos[2].push(M4(x, 13.8, z, nx, nz)); };
+    for (const sz of [-1, 1]) for (let i = 0; i < n; i++) {
+      const x = x0 + i * B, z = sz * (44 + gumOut(x));
+      if (Math.abs(x) < 15 && sz < 0 && Math.abs(x) > 6.5 && Math.abs(Math.abs(x) - 11.5) < 3.2) continue;   // башни
+      put(x, z, 0, sz, sz < 0 && Math.abs(x) < 6.5);
+    }
+    for (const sx of [-1, 1]) for (let z = -38.7; z < 39; z += B) put(sx * L / 2, z, sx, 0, Math.abs(z) < 3);
+    const glass = [0.24, 0.20, 0.15], fr = [0.93, 0.91, 0.85];
+    const win = [[2.9, 5.0, true], [1.9, 3.4, true], [1.7, 2.5, false]];
+    win.forEach((w, f) => {
+      c.inst(kitOf(c, (g) => g.box(w[0] + 0.7, w[1] + 0.45, 0.22, 0, -0.2, 0.11, fr, 5.3)), pos[f]);
+      c.inst(kitOf(c, (g) => { if (w[2]) g.extrude(archO(w[0], w[1]), null, 0.2, glass, 6.1, g._mat(0, 0, 0.22)); else g.box(w[0], w[1], 0.2, 0, 0, 0.22, glass, 6.1); }), pos[f]);
+    });
+    // главный вход: большая арка, белокаменные пояса и карниз, башенки-пинакли по парапету
+    k.extrude(archO(9, 13, 8), null, 0.3, [0.20, 0.17, 0.13], 6.1, k._mat(0, 0, -47.2));
+    k.extrude(archO(10.6, 13.9, 8), null, 0.2, [0.93, 0.91, 0.85], 5.3, k._mat(0, 0, -47.05));
+    const pin = [];
+    for (const sz of [-1, 1]) {
+      for (const [y, h, o] of [[6.8, 0.7, 0.5], [12.6, 0.4, 0.3], [18.2, 1.1, 0.9]]) for (const p of [[-129, 129]]) {
+        // пояс по всему фасаду с учётом выступов павильонов
+        let xa = p[0];
+        const cuts = GUM_PAV.map((q) => [q[0] - q[1] / 2, q[0] + q[1] / 2, q[2]]).sort((a, b) => a[0] - b[0]);
+        for (const cu of cuts) { if (cu[0] > xa) k.box(cu[0] - xa, h, o, (xa + cu[0]) / 2, y, sz * (44 + o / 2), fr, 5.3); k.box(cu[1] - cu[0], h, o, (cu[0] + cu[1]) / 2, y, sz * (44 + cu[2] + o / 2), fr, 5.3); xa = cu[1]; }
+        if (xa < p[1]) k.box(p[1] - xa, h, o, (xa + p[1]) / 2, y, sz * (44 + o / 2), fr, 5.3);
+      }
+      for (let x = -127; x <= 127; x += 8.6) pin.push(M4(x, 19.3, sz * (44 + gumOut(x) + 0.4), 0, sz));
+    }
+    for (const sx of [-1, 1]) { for (const [y, h, o] of [[6.8, 0.7, 0.5], [18.2, 1.1, 0.9]]) k.box(o, h, 88, sx * (129 + o / 2), y, 0, fr, 5.3); for (let z = -40; z <= 40; z += 8) pin.push(M4(sx * 129.4, 19.3, z, sx, 0)); }
+    c.inst(kitOf(c, (g) => { g.box(0.7, 2.0, 0.7, 0, 0, 0, fr, 5.3); g.add(new THREE.ConeGeometry(0.45, 1.4, 4), GUM_R, 0.5, g._mat(0, 2.7, 0, 45)); }), pin);
+    // гирлянды по контурам (ночью ГУМ светится по всем карнизам)
+    for (const sz of [-1, 1]) for (let x = -128; x <= 128; x += 3.2) k.light(x, 19.6, sz * (44 + gumOut(x) + 1), GUM_L, 1.5);
+    for (const sx of [-1, 1]) for (let z = -42; z <= 42; z += 3.5) k.light(sx * 130, 19.6, z, GUM_L, 1.5);
+    for (const p of GUM_PAV) for (const sz of [-1, 1]) { const z = sz * (44 + p[2] + 0.6); for (let i = 0; i <= 6; i++) { const t = i / 6; k.light(p[0] - p[1] / 2 + t * p[1], p[3] + 0.3, z, GUM_L, 1.5); } k.light(p[0], p[3] + p[1] * 0.38, z - sz * (p[2] + 2), GUM_L, 2); }
+    for (const sx of [-1, 1]) for (let i = 0; i < 6; i++) k.light(sx * 11.5, 34.5 + i * 1.8, -45 - 3.6 * (1 - i / 6), GUM_L, 1.4);
+  }
+  function gumRoof(k, c) {
+    // рёбра шуховских сводов — одной деталью-аркой на всех линиях
+    const ribs = [], ribs2 = [];
+    for (const zc of [-23.5, 0, 23.5]) for (let x = -127; x <= 127; x += 3.2) if (Math.abs(x) > 8.5 || zc !== 0) ribs.push(M4(x, 16.5, zc, 0, 1));
+    for (const x of [0, -62, 62]) for (let z = -28; z <= 28; z += 3.2) if (Math.abs(z) > 8.5 || x !== 0) ribs2.push(M4(x, 17.2, z, 1, 0));
+    const ribC = [0.30, 0.33, 0.34];
+    // ребро — узкая полоса-арка над стеклом (одна сторона, 8 граней)
+    c.inst(kitOf(c, (g) => g.add(new THREE.CylinderGeometry(5.6, 5.6, 0.16, 8, 1, true, 0, Math.PI), ribC, 7.1, g._mat(0, 0, 0, 0, 0, Math.PI / 2))), ribs);
+    c.inst(kitOf(c, (g) => g.add(new THREE.CylinderGeometry(4.7, 4.7, 0.14, 8, 1, true, 0, Math.PI), ribC, 7.1, g._mat(0, 0, 0, 0, 0, Math.PI / 2))), ribs2);
+    for (const zc of [-23.5, 0, 23.5]) for (const a of [0.35, 0.8, 1.2, 1.57, 1.94, 2.35, 2.8]) k.box(255, 0.1, 0.1, 0, 16.5 + Math.sin(a) * 5.56, zc + Math.cos(a) * 5.56, ribC, 7.1);
+    for (let i = 0; i < 12; i++) { const a = i / 12 * Math.PI * 2; k.beam([Math.cos(a) * 8.25, 20.4, Math.sin(a) * 8.25], [Math.cos(a) * 1, 26.6, Math.sin(a) * 1], 0.14, ribC, 7.1); }
+    // фонтан под куполом не виден снаружи; на крышах — слуховые окна и дымники
+    const dorm = [];
+    for (const zc of [-36.5, 36.5]) for (let x = -120; x <= 120; x += 12) if (!GUM_PAV.some((p) => Math.abs(x - p[0]) < p[1] / 2 + 2)) dorm.push(M4(x, 19.8, zc + Math.sign(zc) * 3.2, 0, Math.sign(zc)));
+    c.inst(kitOf(c, (g) => { g.box(1.6, 1.6, 1.4, 0, 0, 0, GUM_W, 5.2); gable(g, 1.9, 0.9, 1.6, 0, 1.6, 0, GUM_R, 0.5); }), dorm);
+  }
+  MODELS.moscow.push({
+    id: 'gum', lat: 55.754672, lon: 37.621435, rot: 221.4, near: 1400, instanced: true,
+    clear: [-104, -52, 0, 52, 104].map((s) => ({ x: s * -0.750, z: s * -0.661, r: 54 })),
+    col: [{ w: 258, d: 88, top: 22.4 }, { w: 30, d: 10, top: 45, z: -42 }],
+    far(k) { gumCore(k, true); },
+    parts: [(k) => gumCore(k, false), (k, c) => gumFacade(k, c), (k, c) => gumRoof(k, c)],
+  });
+
+  /* ---------- Колесо обозрения «Солнце Москвы» на ВДНХ ----------
+     Открыто в 2022 г. у южного входа ВДНХ. Высота 140 м (официальные данные mos.ru и vdnh.ru), 30 закрытых кабин.
+     В модели: обод радиусом 62 м, ось на 71,6 м, кабины снаружи обода — верх 140 м; основание — двухэтажный павильон посадки.
+     Положение — по контуру OpenStreetMap (attraction=big_wheel, height=140). Плоскость колеса в модели — по длинной стороне контура. */
+  MODELS.moscow.push({
+    id: 'sunwheel', lat: 55.826746, lon: 37.6263, rot: 83.5, clear: [{ x: 0, z: 0, r: 34 }],
+    col: [{ w: 124, d: 10, top: 138, min: 12 }, { w: 56, d: 28, top: 10 }],
+    build(k, c) {
+      const wh = [0.94, 0.95, 0.96];
+      k.box(56, 4.5, 28, 0, 0, 0, [0.80, 0.81, 0.83], 5.2);
+      k.box(50, 4.2, 24, 0, 4.5, 0, [0.42, 0.55, 0.66], 8.3);
+      k.box(57, 0.8, 29, 0, 8.7, 0, wh, 5.1);
+      for (const sx of [-1, 1]) k.light(sx * 27, 9.8, 0, RED, 2.5);
+      return ferris(k, c, { R: 62, hy: 71.6, n: 30, leg: 44, tilt: 24, axle: 8, w: 3.6, outer: 2.5, legW: 2.8, col: wh, rim: [0.97, 0.97, 0.98], cab: [0.82, 0.88, 0.95], cabR: 2.3, cabOff: 4.1, speed: 0.011, lights: 60, lcol: [[1, 0.78, 0.35], [1, 0.55, 0.2], [1, 0.92, 0.6]] });
+    },
+  });
+
+  /* ---------- Парящий мост в парке «Зарядье» ----------
+     Открыт в 2017 г. (Diller Scofidio + Renfro). V-образная консоль: выносится над Москворецкой набережной и рекой на ~70 м без
+     опор, высота над водой около 15 м; стеклянные ограждения, белый низ. Контур — OpenStreetMap (man_made=bridge, «Парящий мост»).
+     Источник: ru.wikipedia.org/wiki/Парящий_мост. */
+  MODELS.moscow.push({
+    id: 'zarbridge', lat: 55.7499, lon: 37.6290, rot: 0,
+    col: [{ w: 98, d: 7, top: 15.4, min: 11.5, x: 11, z: -1.5, rot: 74.7 }, { w: 124, d: 7, top: 15.4, min: 11.5, x: 52.5, z: -10, rot: 115.2 }],
+    build(k) {
+      const P = ZAR_P, wh = [0.92, 0.92, 0.90], deck = [0.62, 0.55, 0.48], gl = [0.56, 0.68, 0.74];
+      edgesOf(P, (ax, az, ux, uz, nx, nz, L) => {
+        const b = [ax + ux * L, az + uz * L], ins = [ax + ux * L / 2 - nx * 2, az + uz * L / 2 - nz * 2];
+        k.quad([ax, 11.6, az], [b[0], 11.6, b[1]], [b[0], 14, b[1]], [ax, 14, az], wh, 5.1, [ins[0], 13, ins[1]]);
+        k.quad([ax, 14, az], [b[0], 14, b[1]], [b[0], 15.15, b[1]], [ax, 15.15, az], gl, 8.4, [ins[0], 14.5, ins[1]]);
+        k.beam([ax, 15.2, az], [b[0], 15.2, b[1]], 0.12, [0.75, 0.77, 0.78], 7.1);
+        for (let s = 0; s < L; s += 4) k.light(ax + ux * s + nx * 0.3, 11.5, az + uz * s + nz * 0.3, [0.75, 0.88, 1], 1.4);
+      });
+      capK(k, P, 14, deck, 0.5); capK(k, P, 11.6, wh, 5.1, true);
+      // опоры в склоне парка и ступени
+      k.box(9, 11.6, 8, -2, 0, -47, [0.70, 0.70, 0.68], 5.1); k.box(9, 11.6, 8, 79.5, 0, -65.5, [0.70, 0.70, 0.68], 5.1);
+      // смотровая площадка на острие и решётчатый каркас под консолью (видно с реки)
+      for (let i = 1; i < 9; i++) { const t = i / 9; k.beam([-2 + t * 26, 11.6, -48 + t * 98], [-2 + t * 26 + 1, 9.2 + t * 2, -48 + t * 98], 0.25, [0.8, 0.8, 0.8], 7.1); k.beam([79 - t * 53, 11.6, -66 + t * 112], [79 - t * 53, 9.2 + t * 2, -66 + t * 112 - 1], 0.25, [0.8, 0.8, 0.8], 7.1); }
+    },
+  });
+
+  /* ---------- Зимний дворец (Эрмитаж) ----------
+     1754–1762, арх. Ф. Б. Растрелли. Три этажа, высота около 22 м; фасады бирюзово-зелёные, колонны и наличники белые,
+     капители и лепнина охристо-золотые; по балюстраде крыши — 176 статуй и вазы. Главный фасад с тремя арками проездов смотрит
+     на Дворцовую площадь. Контур с дворами — OpenStreetMap (relation 69424). Источник: ru.wikipedia.org/wiki/Зимний_дворец, hermitagemuseum.org. */
+  const WP_W = [0.42, 0.68, 0.60], WP_C = [0.95, 0.94, 0.90], WP_G = [0.88, 0.72, 0.38], WP_R = [0.36, 0.42, 0.40], WP_B = [0.30, 0.27, 0.22];
+  const wpMain = () => { let best = null; edgesOf(WP_RINGS[0], (ax, az, ux, uz, nx, nz, L) => { if (L < 40) return; const s = (ax + ux * L / 2) * 0.57 + (az + uz * L / 2) * 0.82; if (!best || s > best.s) best = { s, ax, az, ux, uz, nx, nz, L }; }); return best; };
+  /* места колонн и окон вдоль наружного контура: шаг ~3,9 м */
+  function wpBays(f) {
+    edgesOf(WP_RINGS[0], (ax, az, ux, uz, nx, nz, L) => {
+      if (L < 2.5) return;
+      const n = Math.max(1, Math.round(L / 3.9)), s = L / n;
+      for (let i = 0; i <= n; i++) f(ax + ux * i * s, az + uz * i * s, nx, nz, i < n ? 'c' : 'e', s);
+      for (let i = 0; i < n; i++) f(ax + ux * (i + 0.5) * s, az + uz * (i + 0.5) * s, nx, nz, 'w', s);
+    });
+  }
+  function wpCore(k, far) {
+    polyBlock(k, WP_RINGS, 0, 22, WP_W, 5.2, WP_R, 0.5);
+    const m = wpMain(), cx = m.ax + m.ux * m.L / 2, cz = m.az + m.uz * m.L / 2;
+    // аттик и флаг над главным проездом
+    k.box(22, 3.4, 3, cx + m.nx * 0.5, 22, cz + m.nz * 0.5, WP_C, 5.3, Math.atan2(m.uz, m.ux) / D2R);
+    k.cyl(0.1, 0.1, 8, cx, 25.4, cz, [0.3, 0.3, 0.3], 7.1, 4);
+    const fl = [[0.95, 0.95, 0.95], [0.1, 0.3, 0.75], [0.85, 0.12, 0.1]];
+    fl.forEach((cc, i) => k.box(0.08, 0.6, 2.6, cx - m.ux * 1.3, 32.2 - i * 0.6, cz - m.uz * 1.3, cc, 5.2, -Math.atan2(m.ux, m.uz) / D2R));
+    if (far) return;
+    bandK(k, WP_RINGS[0], 0.35, 6.4, 7.2, WP_C, 5.3);       // междуэтажный пояс
+    bandK(k, WP_RINGS[0], 0.6, 19.3, 20.4, WP_C, 5.3);      // антаблемент
+    bandK(k, WP_RINGS[0], 0.9, 21.3, 22.0, WP_C, 5.3);      // карниз
+    bandK(k, WP_RINGS[0], 0.1, 0, 0.9, [0.72, 0.70, 0.64], 5.2);   // цоколь
+    // балюстрада по краю крыши
+    edgesOf(WP_RINGS[0], (ax, az, ux, uz, nx, nz, L) => {
+      const b = [ax + ux * L, az + uz * L], ins = [ax + ux * L / 2 - nx * 3, az + uz * L / 2 - nz * 3];
+      k.quad([ax, 22, az], [b[0], 22, b[1]], [b[0], 23.3, b[1]], [ax, 23.3, az], WP_C, 5.3, [ins[0], 22.5, ins[1]]);
+    }, 1);
+    // три арки проездов в середине главного фасада
+    for (const o of [-6.5, 0, 6.5]) k.extrude(archO(4.6, 7.2, 6), null, 0.4, [0.10, 0.11, 0.10], 0.5, new THREE.Matrix4().makeRotationY(Math.atan2(m.nx, m.nz)).setPosition(cx + m.ux * o + m.nx * 0.45, 0, cz + m.uz * o + m.nz * 0.45));
+  }
+  function wpCols(k, c) {
+    const lo = [], hi = [];
+    wpBays((x, z, nx, nz, t) => { if (t !== 'c') return; lo.push(M4(x + nx * 0.42, 0.9, z + nz * 0.42, nx, nz)); hi.push(M4(x + nx * 0.5, 7.2, z + nz * 0.5, nx, nz)); });
+    if (k.q >= 2) c.inst(kitOf(c, (g) => { g.cyl(0.36, 0.32, 5.3, 0, 0, 0, WP_C, 5.3, 5, true); g.box(0.9, 0.5, 0.9, 0, 5.3, 0, WP_G, 7.3); }), lo);
+    c.inst(kitOf(c, (g) => { g.box(1.1, 0.8, 1.1, 0, 0, 0, WP_C, 5.3); g.cyl(0.44, 0.38, 10.4, 0, 0.8, 0, WP_C, 5.3, 6, true); g.box(1.1, 0.9, 1.1, 0, 11.2, 0, WP_G, 7.3); }), hi);
+  }
+  function wpWins(k, c) {
+    const w1 = [], w2 = [], w3 = [];
+    wpBays((x, z, nx, nz, t, s) => { if (t !== 'w' || s < 2.6) return; w1.push(M4(x, 1.7, z, nx, nz)); w2.push(M4(x, 8.4, z, nx, nz)); w3.push(M4(x, 14.6, z, nx, nz)); });
+    const gl = [0.16, 0.19, 0.2];
+    c.inst(kitOf(c, (g) => g.box(1.5, 2.6, 0.24, 0, 0, 0.12, gl, 5.05)), w1);
+    c.inst(kitOf(c, (g) => { g.box(2.5, 4.9, 0.18, 0, -0.35, 0.09, WP_C, 5.3); g.extrude(archO(1.8, 4.3, 3), null, 0.2, gl, 5.05, g._mat(0, 0, 0.2)); }), w2);
+    c.inst(kitOf(c, (g) => { g.box(2.0, 3.0, 0.18, 0, -0.2, 0.09, WP_C, 5.3); g.box(1.5, 2.5, 0.2, 0, 0, 0.2, gl, 5.05); }), w3);
+  }
+  function wpRoof(k, c) {
+    const st = [], va = [];
+    let i = 0;
+    wpBays((x, z, nx, nz, t) => { if (t !== 'c') return; const m = i++ % 4; if (m === 0) st.push(M4(x - nx * 0.1, 23.3, z - nz * 0.1, nx, nz)); else if (m === 2) va.push(M4(x - nx * 0.1, 23.3, z - nz * 0.1, nx, nz)); });
+    c.inst(kitOf(c, (g) => { g.box(0.8, 0.7, 0.8, 0, 0, 0, WP_C, 5.3); g.prism(5, 0.34, 0.22, 1.8, 0, 0.7, 0, WP_B, 7.2); g.box(0.36, 0.42, 0.36, 0, 2.5, 0, WP_B, 7.2); g.beam([0, 2.0, 0], [0.45, 2.6, 0.2], 0.12, WP_B, 7.2); }), st);
+    c.inst(kitOf(c, (g) => { g.box(0.7, 0.6, 0.7, 0, 0, 0, WP_C, 5.3); g.lathe([[0, 0], [0.18, 0], [0.34, 0.6], [0.14, 1.1], [0, 1.25]], 0, 0.6, 0, WP_B, 7.2, 5); }), va);
+    // дымники и слуховые окна на кровле
+    const ch = [];
+    edgesOf(WP_RINGS[0], (ax, az, ux, uz, nx, nz, L) => { for (let s = 6; s < L - 3; s += 14) ch.push(M4(ax + ux * s - nx * 6, 22, az + uz * s - nz * 6, nx, nz)); }, 10);
+    c.inst(kitOf(c, (g) => { g.box(1.4, 2.2, 0.9, 0, 0, 0, WP_W, 5.2); g.box(1.6, 0.25, 1.1, 0, 2.2, 0, WP_C, 5.3); }), ch);
+  }
+  MODELS.spb.push({
+    id: 'winter', lat: 59.940441, lon: 30.313879, rot: 0, near: 1500, instanced: true,
+    clear: [{ x: 13, z: 12, r: 40, minTop: 12 }],
+    col: [{ w: 222, d: 178, top: 24, rot: -36.1 }],
+    far(k) { wpCore(k, true); },
+    parts: [(k) => wpCore(k, false), (k, c) => wpCols(k, c), (k, c) => wpWins(k, c), (k, c) => wpRoof(k, c)],
+  });
+
+  /* ---------- Флэтайрон-билдинг ----------
+     1902, арх. Д. Бёрнем. 22 этажа, высота 87 м; треугольный в плане участок между Пятой авеню и Бродвеем, нос шириной ~2 м
+     смотрит на север, на 23-ю улицу. Известняк в нижних этажах, выше — светлая терракота; тяжёлый венчающий карниз.
+     Контур — OpenStreetMap. Источник: en.wikipedia.org/wiki/Flatiron_Building. */
+  MODELS.nyc.push({
+    id: 'flatiron', lat: 40.741031, lon: -73.989577, rot: 0, glass: true,
+    clear: [{ x: -7, z: 2, r: 15, minTop: 40 }],
+    col: [{ r: 12, top: 87, x: -6, z: 4 }, { r: 6, top: 87, x: 2, z: -18 }, { r: 8, top: 87, x: -14, z: 18 }],
+    build(k, c) {
+      const t = c.tk(), P = FLAT_P, lime = [0.80, 0.76, 0.67], terra = [0.88, 0.83, 0.72];
+      const band = (y0, y1, d, col) => { const Q = offsetPts(P, d); t.fac(3.7, 1.6, 1.0, 12, 0); t.skin([{ y: y0, pts: Q }, { y: y1, pts: Q }], col, 20, 25); t.cap(Q, y0, col, 20, true); t.cap(Q, y1, col, 20); };
+      t.fac(4.6, 1.9, 0.42, 12, 0).prismP(P, 0, 18.2, lime, 20, null, 25);
+      band(18.2, 19.4, 0.35, lime);
+      t.fac(3.72, 1.55, 0.4, 12, 0).prismP(P, 19.4, 73.4, terra, 20, null, 25);
+      band(73.4, 74.6, 0.3, terra);
+      t.fac(3.72, 1.55, 0.3, 12, 0).prismP(P, 74.6, 82.2, [0.84, 0.79, 0.68], 20, null, 25);
+      band(82.2, 84.4, 1.5, terra);
+      t.fac(3.7, 1.6, 1.0, 12, 0).prismP(offsetPts(P, -0.3), 84.4, 86, terra, 20, ROOFC, 25);
+      t.fac(3.4, 2.0, 0.5, 12, 0).prismP(rect(9, 6, 29, -10, 12), 86, 89.5, lime, 20, ROOFC);
+      for (let i = 0; i < 4; i++) t.light(-24 + i * 7, 3.2, 16 + i * 4, WARM, 1.6);
+    },
+  });
+
+  /* ---------- Рокфеллер-центр: 30 Рокфеллер-плаза (Comcast Building) ----------
+     1933, ар-деко, 70 этажей, 259 м; узкая пластина с уступами на торцах, известняк с тёмными вертикальными полосами окон.
+     На крыше — смотровая площадка Top of the Rock. К востоку — нижняя площадь с катком и позолоченной статуей Прометея
+     (П. Мэншип, 1934) и флагами по периметру. Части здания и их высоты — OpenStreetMap. Источник: en.wikipedia.org/wiki/30_Rockefeller_Plaza. */
+  MODELS.nyc.push({
+    id: 'rock30', lat: 40.759026, lon: -73.979356, rot: 0, glass: true,
+    clear: [{ x: 0, z: 0, r: 44 }],
+    col: [{ w: 70, d: 19, top: 260, x: 7, z: 4, rot: 28.9 }, { w: 100, d: 31, top: 133, x: 8, z: 5, rot: 28.9 }, { w: 160, d: 56, top: 10, x: -27, z: -13, rot: 28.9 }],
+    build(k, c) {
+      const t = c.tk(), lime = [0.78, 0.74, 0.66], N = ROCK_P.length;
+      ROCK_P.forEach((p, i) => {
+        const h = p[0], P = offsetPts(p[1], 0.22 * (N - 1 - i));
+        t.fac(3.75, h > 100 ? 2.05 : 2.4, 0.28, 13, 0).prismP(P, 0, h, lime, 20, ROOFC, 30);
+        if (h > 100) { t.fac(3.7, 1.6, 1.0, 12, 0); t.skin([{ y: h, pts: P }, { y: h + 1.4, pts: offsetPts(P, -0.25) }], lime, 20, 30); t.cap(offsetPts(P, -0.25), h + 1.4, ROOFC, 0.5); }
+      });
+      // Top of the Rock: стеклянные экраны и мачта; заградительные огни
+      const top = ROCK_P[N - 1][1], cc = centerOf(top);
+      t.fac(3.6, 1.6, 0.05, 11, 0); t.skin([{ y: 261.4, pts: offsetPts(top, -0.5) }, { y: 263.2, pts: offsetPts(top, -0.5) }], [0.6, 0.7, 0.75], 20, 30);
+      k.cyl(0.4, 0.25, 12, cc[0], 261.4, cc[1], [0.5, 0.5, 0.52], 7.1, 6);
+      bl(t, cc[0], 274, cc[1]); for (const p of top) bl(t, p[0], 262, p[1], 0.5);
+      // нижняя площадь: каток, Прометей, флаги
+      const ax = [0.875, 0.483], px = 65.6, pz = 35.5, rx = px + ax[0] * 22, rz = pz + ax[1] * 22;
+      capK(k, rect(46, 28, 28.9, rx, rz), 0.1, [0.46, 0.44, 0.42], 0.5);
+      capK(k, rect(36, 18, 28.9, rx, rz), 0.16, [0.86, 0.91, 0.96], 0.5);
+      k.box(9, 1.6, 4, px - ax[0] * 1.5, 0, pz - ax[1] * 1.5, [0.40, 0.38, 0.36], 5.2, 28.9);
+      const G = [0.98, 0.74, 0.25];
+      k.sphere(1.4, px, 3.2, pz, G, 7.4, 1.8, 0.7, 0.9, 10); k.sphere(0.55, px + ax[0] * 1.9, 4.0, pz + ax[1] * 1.9, G, 7.4, 1, 1, 1, 8);
+      k.torus(3.1, 0.18, px - ax[0] * 0.4, 3.6, pz - ax[1] * 0.4, G, 7.4, new THREE.Matrix4().makeRotationY(Math.atan2(ax[0], ax[1])), 16);
+      const fc = [[0.85, 0.15, 0.12], [0.15, 0.35, 0.8], [0.95, 0.95, 0.95], [0.1, 0.6, 0.3], [0.95, 0.75, 0.15]];
+      const ring = rect(52, 34, 28.9, rx, rz);
+      let fi = 0;
+      edgesOf(ring, (ax0, az0, ux, uz, nx, nz, L) => { for (let s = 1.5; s < L; s += 3.4) { const x = ax0 + ux * s, z = az0 + uz * s; k.cyl(0.07, 0.06, 8, x, 0, z, [0.85, 0.85, 0.85], 7.1, 4); k.box(0.06, 1.0, 1.6, x + nx * 0.85, 6.9, z + nz * 0.85, fc[fi++ % fc.length], 5.2, -Math.atan2(nx, nz) / D2R); } });
+      for (let i = 0; i < 10; i++) k.light(rx + (i - 4.5) * 3.6 * ax[0], 0.8, rz + (i - 4.5) * 3.6 * ax[1], WARM, 2);
+    },
+  });
+
+  /* ---------- Перекрёсток Сибуя ----------
+     «Скрэмбл»: пешеходы идут во все стороны сразу, включая диагонали. Вокруг — Q-FRONT (стеклянный фасад-экран Q's EYE),
+     MAGNET by SHIBUYA109, Shibuya Ekimae Building и соседние дома с большими экранами; к западу, на развилке Догэндзака и
+     Бункамура-дори, — Shibuya 109 (1979): серебристая башня-цилиндр с вывеской «109». Контуры и высоты — OpenStreetMap.
+     Источники: en.wikipedia.org/wiki/Shibuya_Crossing, en.wikipedia.org/wiki/Shibuya_109. */
+  function shibScreen(t, P, y0, y1, pal, minDot, inset) {
+    // экран на стороне, которая лучше всего смотрит на перекрёсток (0, 0)
+    let best = null;
+    edgesOf(P, (ax, az, ux, uz, nx, nz, L) => {
+      const mx = ax + ux * L / 2, mz = az + uz * L / 2, dl = Math.hypot(mx, mz), d = -(mx * nx + mz * nz) / dl;
+      if (d > (minDot || 0.3) && L > 7 && (!best || L * d > best.s)) best = { s: L * d, ax, az, ux, uz, nx, nz, L };
+    });
+    if (!best) return;
+    const b = best, i0 = inset || 1.2, A = [b.ax + b.ux * i0 + b.nx * 0.35, b.az + b.uz * i0 + b.nz * 0.35], B = [b.ax + b.ux * (b.L - i0) + b.nx * 0.35, b.az + b.uz * (b.L - i0) + b.nz * 0.35];
+    t.fac(3, 3, 0, 0, pal); t.skin([{ y: y0, pts: [A, B] }, { y: y1, pts: [A, B] }], [0.1, 0.1, 0.12], 26.3 + pal * 0.07, 30, null, true);
+  }
+  const SHIB_B = [['qf', 45.9, [0.30, 0.36, 0.42], [5.7, 2.0, 0.12, 1, 0], [8, 43, 4]], ['mag', 34.2, [0.70, 0.72, 0.74], [4.2, 1.8, 0.3, 5, 0], [15, 32, 3]],
+    ['eki', 35.1, [0.62, 0.60, 0.56], [4.2, 1.6, 0.35, 3, 0], [12, 33, 5]], ['dkb', 37.8, [0.66, 0.66, 0.64], [4.3, 1.7, 0.3, 4, 0], [10, 30, 6]]];
+  MODELS.tokyo.push({
+    id: 'shibuya', lat: 35.659482, lon: 139.700554, rot: 0, glass: true, near: 1300,
+    clear: [{ x: -17, z: -41, r: 9, minTop: 20 }, { x: 35, z: -41, r: 9, minTop: 20 }, { x: -57, z: 30, r: 9, minTop: 20 }, { x: -88, z: -32, r: 8, minTop: 20 }, { x: -153, z: -13, r: 11, minTop: 20 }],
+    col: [{ r: 14, x: -17, z: -43, top: 46 }, { r: 13, x: 35, z: -38, top: 35 }, { r: 14, x: -57, z: 30, top: 36 }, { r: 12, x: -86, z: -37, top: 38 }, { r: 18, x: -162, z: -14, top: 34 }, { r: 7.5, x: -137.8, z: -7.5, top: 47 }],
+    far(k, c) {
+      const t = c.tk();
+      for (const b of SHIB_B) t.fac(...b[3]).prismP(SHIB_P[b[0]], 0, b[1], b[2], 20, ROOFC);
+      t.fac(4.2, 1.8, 0.3, 5, 0).prismP(SHIB_P.s109, 0, 33.6, [0.74, 0.75, 0.77], 20, ROOFC);
+      t.fac(3.6, 2, 0.4, 0, 0).prismP(ngon(14, 7.2, 0, -137.8, -7.5), 0, 46, [0.80, 0.82, 0.85], 25, ROOFC);
+    },
+    build(k, c) {
+      const t = c.tk();
+      for (const b of SHIB_B) { t.fac(...b[3]).prismP(SHIB_P[b[0]], 0, b[1], b[2], 20, ROOFC); shibScreen(t, SHIB_P[b[0]], b[4][0], b[4][1], b[4][2]); }
+      // Q-FRONT: весь угловой фасад — экран; на крышах — рекламные щиты
+      shibScreen(t, offsetPts(SHIB_P.qf, 0.1), 2, 6, 7, 0.1, 2);
+      t.fac(3, 3, 0, 0, 2); t.skin([{ y: 34.2, pts: [[28, -13], [44.5, -12]] }, { y: 40, pts: [[28, -13], [44.5, -12]] }], [0.1, 0.1, 0.1], 26.6, 30, null, true);
+      t.fac(3, 3, 0, 0, 5); t.skin([{ y: 35.1, pts: [[-48, 52], [-42, 21]] }, { y: 40, pts: [[-48, 52], [-42, 21]] }], [0.1, 0.1, 0.1], 26.2, 30, null, true);
+      // Shibuya 109: корпус и серебристый цилиндр с вывеской
+      t.fac(4.2, 1.8, 0.35, 5, 0).prismP(SHIB_P.s109, 0, 33.6, [0.74, 0.75, 0.77], 20, ROOFC);
+      const cyl = ngon(20, 7.2, 0, -137.8, -7.5);
+      t.fac(3.4, 1.4, 0.2, 0, 0).prismP(cyl, 0, 40.5, [0.80, 0.82, 0.85], 25, null, 25);
+      t.fac(3, 3, 0, 0, 3).prismP(ngon(20, 7.5, 0, -137.8, -7.5), 40.5, 46.5, [0.1, 0.1, 0.1], 26.4, ROOFC, 25);
+      const arc = ngon(20, 7.55, 0, -137.8, -7.5).filter((p) => p[0] > -137.8 + 3);
+      t.fac(3, 3, 0, 0, 6); t.skin([{ y: 9, pts: arc }, { y: 30, pts: arc }], [0.1, 0.1, 0.1], 26.5, 30, null, true);
+      bl(t, -137.8, 47, -7.5);
+      // разметка «скрэмбла»: четыре зебры по сторонам и две по диагоналям
+      const W = [0.86, 0.86, 0.84];
+      const zebra = (a, b, w) => {
+        const dx = b[0] - a[0], dz = b[1] - a[1], L = Math.hypot(dx, dz), ux = dx / L, uz = dz / L, nx = -uz, nz = ux;
+        for (let s = 0.4; s < L; s += 1.0) { const x = a[0] + ux * s, z = a[1] + uz * s; k.quad([x - nx * w / 2, 0.14, z - nz * w / 2], [x + ux * 0.5 - nx * w / 2, 0.14, z + uz * 0.5 - nz * w / 2], [x + ux * 0.5 + nx * w / 2, 0.14, z + uz * 0.5 + nz * w / 2], [x + nx * w / 2, 0.14, z + nz * w / 2], W, 0.5, [x, -5, z]); }
+      };
+      const C = [[-36, -27], [17, -24], [18, 7], [-37, 9]];
+      for (let i = 0; i < 4; i++) zebra(C[i], C[(i + 1) % 4], 4.5);
+      zebra([-31, -22], [13, 3], 4.5); zebra([12, -19], [-31, 4], 4.5);
+      // фонари и огни экранов отражаются на мокром асфальте — только огни у переходов
+      for (const p of C) t.light(p[0], 6, p[1], WARM, 2.5);
+    },
+  });
+
   /* ====================== ПАСХАЛКИ ======================
      Маленькие спрятанные сюрпризы: пролети рядом — и находка засчитается.
      Контракт для меню и дополнений: window.EasterEggs = [{ id, city, x, z, y, r, name, hint, night }]
@@ -3016,7 +4021,7 @@
     /* Добавить сооружения городу: описание, массив описаний (см. комментарий в начале файла). */
     register(cityId, def) { (REG[cityId] = REG[cityId] || []).push(...(Array.isArray(def) ? def : [def])); },
     list(cityId) { return defsFor(cityId).map((d) => d.id); },
-    kit: { ngon, rect, shape, suspension, stalin, lattice, drumDome, gable, star5, minaret, ferris, archPanel, operaShell },
+    kit: { ngon, rect, shape, suspension, stalin, lattice, drumDome, gable, star5, minaret, ferris, archPanel, operaShell, TKit, densify, offsetPts, rotPts, scalePts, rrect, slopePrism },
     eggs: EGGS,
 
     /* До постройки кварталов: какие дома и мосты OpenStreetMap не строить. */
@@ -3025,13 +4030,13 @@
       for (const d of defsFor(cityId)) {
         const a = anchor(world, cityId, d); if (!a) continue;
         const cl = typeof d.clear === 'number' ? [{ x: 0, z: 0, r: d.clear }] : (d.clear || []);
-        for (const c of cl) circles.push({ x: a.x + (c.x || 0), z: a.z + (c.z || 0), r2: c.r * c.r, minTop: c.minTop || 0 });
+        for (const c of cl) circles.push({ x: a.x + (c.x || 0), z: a.z + (c.z || 0), r2: c.r * c.r, minTop: c.minTop || 0, maxTop: c.maxTop || 1e9 });
         if (d.bridge) { const r = (d.rot || 0) * D2R; corridors.push({ x: a.x, z: a.z, cos: Math.cos(r), sin: Math.sin(r), half: d.bridge.half, cross: d.bridge.cross }); }
       }
       if (!circles.length && !corridors.length) return null;
       return {
         skipBuilding(x, z, top) {
-          for (let i = 0; i < circles.length; i++) { const c = circles[i], dx = x - c.x, dz = z - c.z; if (dx * dx + dz * dz < c.r2 && top >= c.minTop) return true; }
+          for (let i = 0; i < circles.length; i++) { const c = circles[i], dx = x - c.x, dz = z - c.z; if (dx * dx + dz * dz < c.r2 && top >= c.minTop && top <= c.maxTop) return true; }
           return false;
         },
         skipBridge(br) {
@@ -3045,58 +4050,212 @@
       };
     },
 
-    /* После постройки города: модели, огни, препятствия. */
+    /* После постройки города: модели, огни, препятствия.
+       Чтобы загрузка и полёт шли без рывков: при загрузке строится не больше SYNC_MS миллисекунд моделей (ближние к старту — первыми),
+       остальное — в очереди по кусочку за кадр (FRAME_MS). У описаний с far() дальняя упрощённая версия строится сразу,
+       а подробная (build или parts — по куску за кадр) — когда самолёт подлетает ближе near × 1.7; показывается ближе near. */
     build(world, cityId) {
       const defs = defsFor(cityId);
       if (!defs.length && !(EGGS[cityId] || []).length) return null;
+      const SYNC_MS = 22, FRAME_MS = 3;
       const qs = world.settings && world.settings.quality;
       const q = qs === 'low' ? 0 : qs === 'medium' ? 1 : 2;
       const mat = world.bldMat.clone();
       mat.uniforms = world.U; mat.side = THREE.DoubleSide;
+      let twMat = null, instMat = null;
+      const tw = () => twMat || (twMat = towerMaterial(world, q));
+      // повторяющиеся детали (колонны, статуи): InstancedMesh с тем же шейдером домов, если его можно научить экземплярам
+      const inst = () => {
+        if (instMat !== null) return instMat;
+        instMat = false;
+        const vs = world.bldMat.vertexShader, a = 'modelMatrix * vec4(position,1.)', b = 'vN = normal;';
+        if (vs.includes(a) && vs.includes(b)) {
+          instMat = mat.clone(); instMat.uniforms = world.U;
+          instMat.vertexShader = vs.replace(a, 'modelMatrix * instanceMatrix * vec4(position,1.)').replace(b, 'vN = mat3(instanceMatrix) * normal;');
+        }
+        return instMat;
+      };
       const lights = { pos: [], col: [], size: [], dir: [] };
       const group = new THREE.Group(); group.name = 'landmarks';
       world.scene.add(group);
-      const colliders = [], updaters = [], built = [];
+      const colliders = [], updaters = [], built = [], entries = [], queue = [];
+      const pointsOf = (L) => {
+        if (!L.pos.length || !world.lightMat) return null;
+        const geo = new THREE.BufferGeometry();
+        geo.setAttribute('position', new THREE.Float32BufferAttribute(L.pos, 3));
+        geo.setAttribute('aCol', new THREE.Float32BufferAttribute(L.col, 3));
+        geo.setAttribute('aSize', new THREE.Float32BufferAttribute(L.size, 1));
+        geo.setAttribute('aDir', new THREE.Float32BufferAttribute(L.dir, 1));
+        const pts = new THREE.Points(geo, world.lightMat);
+        pts.frustumCulled = false; pts.renderOrder = 5;
+        return pts;
+      };
+      /* один кусок постройки: свой Kit, общий TKit и экземпляры; меши — в parent */
+      const run = (d, a, fn, L, parent) => {
+        const k = new Kit(q, L); k.place(a.x, a.z, d.rot || 0);
+        let t = null; const extra = [];
+        const ctx = {
+          q, world, scene: parent, material: mat,
+          part: () => new Kit(q, L),
+          tk: () => { if (!t) { t = new TKit(q, L); t.place(a.x, a.z, d.rot || 0); } return t; },
+          /* экземпляры: geoKit — Kit с одной деталью (в своих координатах), mats — матрицы Matrix4 в координатах модели */
+          inst: (geoKit, mats) => {
+            const im = inst();
+            if (!im) {
+              // без экземпляров: копии детали сливаем в один меш
+              const g0 = geoKit.mesh(mat); if (!g0) return;
+              const src = g0.geometry, n = src.attributes.position.count, M = new THREE.Matrix4(), N3 = new THREE.Matrix3(), v = new THREE.Vector3();
+              const pos = new Float32Array(n * 3 * mats.length), nor = new Float32Array(pos.length), col = new Float32Array(pos.length), uvw = new Float32Array(pos.length);
+              mats.forEach((m, i) => {
+                M.copy(k.M).multiply(m); N3.getNormalMatrix(M);
+                for (let j = 0; j < n; j++) {
+                  const o = (i * n + j) * 3;
+                  v.fromBufferAttribute(src.attributes.position, j).applyMatrix4(M); pos[o] = v.x; pos[o + 1] = v.y; pos[o + 2] = v.z;
+                  v.fromBufferAttribute(src.attributes.normal, j).applyMatrix3(N3).normalize(); nor[o] = v.x; nor[o + 1] = v.y; nor[o + 2] = v.z;
+                  for (let c = 0; c < 3; c++) { col[o + c] = src.attributes.aCol.array[j * 3 + c]; uvw[o + c] = src.attributes.aUV.array[j * 3 + c]; }
+                  uvw[o + 1] = pos[o + 1];
+                }
+              });
+              const g = new THREE.BufferGeometry();
+              g.setAttribute('position', new THREE.BufferAttribute(pos, 3)); g.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+              g.setAttribute('aCol', new THREE.BufferAttribute(col, 3)); g.setAttribute('aUV', new THREE.BufferAttribute(uvw, 3));
+              g.computeBoundingSphere(); src.dispose();
+              const mm = new THREE.Mesh(g, mat); mm.name = 'lm:' + d.id + ':copies'; extra.push(mm);
+              return;
+            }
+            const g = geoKit.mesh(im); if (!g) return;
+            const mesh = new THREE.InstancedMesh(g.geometry, im, mats.length);
+            const M = new THREE.Matrix4();
+            mats.forEach((m, i) => mesh.setMatrixAt(i, M.copy(k.M).multiply(m)));
+            mesh.frustumCulled = false; mesh.name = 'lm:' + d.id + ':inst';
+            extra.push(mesh);
+          },
+        };
+        const r = fn(k, ctx);
+        const m = k.mesh(mat); if (m) { m.name = 'lm:' + d.id; parent.add(m); }
+        if (t) { const mm = t.mesh(tw()); if (mm) { mm.name = 'lm:' + d.id + ':glass'; parent.add(mm); } }
+        for (const e of extra) parent.add(e);
+        if (r && r.update) updaters.push(r);
+        return r;
+      };
+      const cam0 = (window.game && game.ac && game.ac.p) || null;
+      const order = [];
       for (const d of defs) {
         const a = anchor(world, cityId, d); if (!a) continue;
+        const rot = (d.rot || 0) * D2R, c0 = Math.cos(rot), s0 = Math.sin(rot);
+        for (const c of d.col || []) {
+          const lx = c.x || 0, lz = c.z || 0;
+          const o = { x: a.x + lx * c0 - lz * s0, z: a.z + lx * s0 + lz * c0, top: c.top, min: c.min || 0 };
+          if (c.r !== undefined) o.r = c.r;
+          else { const rr = rot + (c.rot || 0) * D2R; o.hw = c.w / 2; o.hd = c.d / 2; o.cos = Math.cos(rr); o.sin = Math.sin(rr); }
+          colliders.push(o);
+        }
+        order.push({ d, a, dist: cam0 ? Math.hypot(a.x - cam0.x, a.z - cam0.z) : 0 });
+      }
+      order.sort((x, y) => x.dist - y.dist);
+      const tSync = performance.now();
+      for (const o of order) {
+        const { d, a } = o;
         try {
-          const k = new Kit(q, lights);
-          k.place(a.x, a.z, d.rot || 0);
-          const ctx = { q, world, scene: group, material: mat, part: () => { const p = new Kit(q, lights); return p; } };
-          const r = d.build(k, ctx);
-          const mesh = k.mesh(mat);
-          if (mesh) { mesh.name = 'lm:' + d.id; group.add(mesh); }
-          if (r && r.update) updaters.push(r);
-          const rot = (d.rot || 0) * D2R, c0 = Math.cos(rot), s0 = Math.sin(rot);
-          for (const c of d.col || []) {
-            const lx = c.x || 0, lz = c.z || 0;
-            const o = { x: a.x + lx * c0 - lz * s0, z: a.z + lx * s0 + lz * c0, top: c.top, min: c.min || 0 };
-            if (c.r !== undefined) o.r = c.r;
-            else { const rr = rot + (c.rot || 0) * D2R; o.hw = c.w / 2; o.hd = c.d / 2; o.cos = Math.cos(rr); o.sin = Math.sin(rr); }
-            colliders.push(o);
+          const e = { d, a, far: null, near: null, units: d.parts || (d.build ? [d.build] : []), left: 0, queued: false, ready: false, on: false };
+          if (d.far) {
+            e.far = new THREE.Group(); e.far.name = 'lm:' + d.id + ':far'; group.add(e.far);
+            run(d, a, d.far, lights, e.far);
           }
+          const wantNear = e.units.length && (!d.far || q >= (d.minQ === undefined ? 1 : d.minQ));
+          if (wantNear) {
+            e.near = new THREE.Group(); e.near.name = 'lm:' + d.id; group.add(e.near);
+            if (!d.far && !d.lazy && performance.now() - tSync < SYNC_MS) {
+              for (const u of e.units) run(d, a, u, lights, e.near);
+              e.ready = true; e.on = true;
+            } else if (!d.far) e.lazy = true;   // строим в полёте, как только очередь дойдёт
+          }
+          entries.push(e);
           built.push(d.id);
-        } catch (e) { console.warn('Landmarks: не удалось построить ' + d.id, e); }
+        } catch (err) { console.warn('Landmarks: не удалось построить ' + d.id, err); }
       }
-      let pts = null;
-      if (lights.pos.length && world.lightMat) {
-        const geo = new THREE.BufferGeometry();
-        geo.setAttribute('position', new THREE.Float32BufferAttribute(lights.pos, 3));
-        geo.setAttribute('aCol', new THREE.Float32BufferAttribute(lights.col, 3));
-        geo.setAttribute('aSize', new THREE.Float32BufferAttribute(lights.size, 1));
-        geo.setAttribute('aDir', new THREE.Float32BufferAttribute(lights.dir, 1));
-        pts = new THREE.Points(geo, world.lightMat);
-        pts.frustumCulled = false; pts.renderOrder = 5;
-        group.add(pts);
+      /* поставить подробную версию в очередь: по куску за кадр, огни куска — своими точками */
+      // общая очередь построек мира (world.buildQueue, js/world.js), если она есть, иначе своя
+      const BQ = world.buildQueue && world.buildQueue.push ? world.buildQueue : null;
+      const stat = { syncMs: 0, units: 0, unitMax: 0, unitMaxId: '' };
+      const enqueue = (e) => {
+        if (e.queued || !e.near) return;
+        e.queued = true; e.left = e.units.length;
+        e.units.forEach((u, i) => {
+          const job = { e, run: () => {
+            if (disposed) return;
+            const L = { pos: [], col: [], size: [], dir: [] }, t0 = performance.now();
+            try { run(e.d, e.a, u, L, e.near); } catch (err) { console.warn('Landmarks: ' + e.d.id, err); }
+            const p = pointsOf(L); if (p) e.near.add(p);
+            const dt = performance.now() - t0; stat.units++;
+            if (dt > stat.unitMax) { stat.unitMax = dt; stat.unitMaxId = e.d.id + '#' + i; }
+            if (--e.left <= 0) e.ready = true;
+          } };
+          if (BQ) BQ.push(job.run, 1, e.a.x, e.a.z); else queue.push(job);
+        });
+      };
+      let disposed = false;
+      for (const e of entries) {
+        if (e.near && !e.ready) e.near.visible = false;
+        if (e.lazy) enqueue(e);
       }
+      let pts = pointsOf(lights);
+      if (pts) group.add(pts);
+      // «запал» шейдеров: невидимый треугольник с каждым материалом, чтобы шейдер собрался при первом кадре, а не в полёте
+      const primer = (m, instanced) => {
+        const g = new THREE.BufferGeometry();
+        g.setAttribute('position', new THREE.Float32BufferAttribute([0, -1e4, 0, 0, -1e4, 0, 0, -1e4, 0], 3));
+        g.setAttribute('normal', new THREE.Float32BufferAttribute([0, 1, 0, 0, 1, 0, 0, 1, 0], 3));
+        g.setAttribute('aCol', new THREE.Float32BufferAttribute(new Array(9).fill(0), 3));
+        g.setAttribute('aUV', new THREE.Float32BufferAttribute(new Array(9).fill(0), 3));
+        g.setAttribute('aT', new THREE.Float32BufferAttribute(new Array(12).fill(1), 4));
+        const mm = instanced ? new THREE.InstancedMesh(g, m, 1) : new THREE.Mesh(g, m);
+        if (instanced) mm.setMatrixAt(0, new THREE.Matrix4());
+        mm.frustumCulled = false; mm.name = 'lm:primer'; group.add(mm);
+      };
+      stat.syncMs = performance.now() - tSync;
+      if (defs.some((d) => d.glass)) primer(tw());
+      if (defs.some((d) => d.instanced) && inst()) primer(inst(), true);
       let eggs = null;
       try { eggs = buildEggs(world, cityId, q, mat, group); } catch (e) { console.warn('Landmarks: пасхалки', e); }
+      const lod = entries.filter((e) => e.far);
+      const P = new THREE.Vector3();
+      let tLod = 0;
       return {
-        group, colliders, built, eggs,
-        update(dt, camera, w) { for (const u of updaters) u.update(dt, camera, w); if (eggs) eggs.update(dt, camera, w); },
+        group, colliders, built, eggs, entries, stat,
+        update(dt, camera, w) {
+          for (const u of updaters) u.update(dt, camera, w);
+          if (eggs) eggs.update(dt, camera, w);
+          if (!camera) return;
+          const C = camera.position;
+          // смена дальней и ближней версий (с запасом, чтобы не мигало на границе)
+          if ((tLod += dt) > 0.1 || queue.length) {
+            tLod = 0;
+            for (const e of lod) {
+              const R = e.d.near || 1500, dd = Math.hypot(C.x - e.a.x, C.z - e.a.z, Math.max(0, C.y - 400) * 0.6);
+              if (e.near && !e.queued && dd < R * 1.7) enqueue(e);
+              const on = e.ready && dd < (e.on ? R * 1.12 : R);
+              if (on !== e.on || e.far.visible === on) { e.on = on; e.near.visible = on; e.far.visible = !on; }
+            }
+            for (const e of entries) if (e.lazy && e.ready && !e.on) { e.on = true; e.near.visible = true; }
+          }
+          // очередь: ближние куски первыми, не дольше FRAME_MS за кадр (минимум один кусок)
+          if (queue.length) {
+            const t0 = performance.now();
+            do {
+              let bi = 0, bd = Infinity;
+              for (let i = 0; i < queue.length; i++) { const a = queue[i].e.a, dd = (a.x - C.x) * (a.x - C.x) + (a.z - C.z) * (a.z - C.z); if (dd < bd) { bd = dd; bi = i; } }
+              const job = queue.splice(bi, 1)[0];
+              job.run();
+            } while (queue.length && performance.now() - t0 < FRAME_MS);
+          }
+        },
+        /* сколько кусков ещё в очереди (для проверок) */
+        pending() { return entries.reduce((n, e) => n + (e.queued && !e.ready ? e.left : 0), 0); },
         dispose() {
+          disposed = true;
           group.traverse((o) => { if (o.geometry) o.geometry.dispose(); });
-          mat.dispose();
+          mat.dispose(); if (twMat) twMat.dispose(); if (instMat) instMat.dispose();
           if (group.parent) group.parent.remove(group);
         },
       };

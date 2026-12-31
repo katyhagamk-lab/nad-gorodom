@@ -2,6 +2,13 @@
 'use strict';
 
 (function () {
+  // AudioParam бросает ошибку на NaN/Infinity: все значения проходят через эти помощники
+  const fin = (v, d) => (Number.isFinite(v) ? v : d);
+  const tgt = (param, v, t, tau) => {
+    if (!Number.isFinite(v) || !Number.isFinite(t)) return;
+    param.setTargetAtTime(v < param.minValue ? param.minValue : v > param.maxValue ? param.maxValue : v, t, tau);
+  };
+
   class Sound {
     constructor(settings) {
       this.settings = settings;
@@ -14,7 +21,7 @@
       const AC = window.AudioContext || window.webkitAudioContext;
       if (!AC) return;
       const c = (this.ctx = new AC());
-      this.master = c.createGain(); this.master.gain.value = this.settings.volume ?? 0.7; this.master.connect(c.destination);
+      this.master = c.createGain(); this.master.gain.value = clamp(fin(this.settings.volume, 0.7), 0, 1); this.master.connect(c.destination);
       // шум
       const len = c.sampleRate * 2;
       const buf = c.createBuffer(1, len, c.sampleRate);
@@ -45,36 +52,36 @@
       this.hornG = c.createGain(); this.hornG.gain.value = 0; const hf = c.createBiquadFilter(); hf.type = 'bandpass'; hf.frequency.value = 1800; hf.Q.value = 3;
       this.horn.connect(hf); hf.connect(this.hornG); this.hornG.connect(this.master); this.horn.start();
     }
-    setVolume(v) { if (this.master) this.master.gain.value = v; }
+    setVolume(v) { if (this.master && Number.isFinite(v)) this.master.gain.value = clamp(v, 0, 1); }
 
     update(dt, ac, game) {
       const c = this.ctx;
       if (!c || !ac) return;
       const t = c.currentTime;
       const paused = game.paused || !game.flying;
-      const k = (g, v) => g.gain.setTargetAtTime(paused ? 0 : v, t, 0.08);
+      const k = (g, v) => tgt(g.gain, paused ? 0 : v, t, 0.08);
       const inside = game.camera.mode === 'cockpit';
       if (ac.def.kind === 'prop') {
         const e = ac.engines[0];
         const f = e.rpm / 60 * 2;
-        this.o1.frequency.setTargetAtTime(Math.max(20, f), t, 0.05);
-        this.o2.frequency.setTargetAtTime(Math.max(20, f * 0.5), t, 0.05);
-        this.engLP.frequency.setTargetAtTime(400 + e.rpm * 0.5, t, 0.1);
-        this.engNoiseF.frequency.setTargetAtTime(150 + e.rpm * 0.15, t, 0.1);
+        tgt(this.o1.frequency, Math.max(20, f), t, 0.05);
+        tgt(this.o2.frequency, Math.max(20, f * 0.5), t, 0.05);
+        tgt(this.engLP.frequency, 400 + e.rpm * 0.5, t, 0.1);
+        tgt(this.engNoiseF.frequency, 150 + e.rpm * 0.15, t, 0.1);
         k(this.eng, e.rpm > 50 ? (0.05 + 0.13 * (e.power || 0) / ac.def.engine.Pmax + 0.04 * e.rpm / 2700) * (inside ? 1.1 : 0.8) : 0);
         k(this.jet, 0); k(this.whineG, 0);
       } else {
         const en = ac.engines, n1 = en.reduce((x, e) => x + e.n1, 0) / en.length, n2 = en.reduce((x, e) => x + e.n2, 0) / en.length;
-        this.jetF.frequency.setTargetAtTime(200 + n1 * 14, t, 0.2);
+        tgt(this.jetF.frequency, 200 + n1 * 14, t, 0.2);
         k(this.jet, n1 > 1 ? (0.03 + Math.pow(n1 / 100, 2.2) * 0.35) * (inside ? 0.45 : 1) : 0);
-        this.whine.frequency.setTargetAtTime(1500 + n2 * 38, t, 0.3);
+        tgt(this.whine.frequency, 1500 + n2 * 38, t, 0.3);
         k(this.whineG, n2 > 5 ? 0.012 * n2 / 100 * (inside ? 0.4 : 1) : 0);
         k(this.eng, 0);
       }
-      const v = ac.tas || 0;
-      this.windF.frequency.setTargetAtTime(400 + v * 12, t, 0.2);
+      const v = fin(ac.tas, 0);
+      tgt(this.windF.frequency, 400 + v * 12, t, 0.2);
       k(this.wind, clamp(v * v / 9000, 0, 0.32) * (inside ? 0.6 : 1));
-      k(this.roll, ac.onGround ? clamp(ac.gs / 30, 0, 1) * 0.25 : 0);
+      k(this.roll, ac.onGround ? clamp(fin(ac.gs, 0) / 30, 0, 1) * 0.25 : 0);
       // сирена сваливания (Cessna)
       const horn = ac.warn.stall && ac.def.kind === 'prop' && ac.powered();
       k(this.hornG, horn ? 0.12 : 0);
@@ -84,6 +91,7 @@
 
     beep(freq, dur, type = 'sine', vol = 0.15, when = 0) {
       const c = this.ctx; if (!c) return;
+      if (!Number.isFinite(freq + dur + vol + when) || dur <= 0) return;
       const o = c.createOscillator(); o.type = type; o.frequency.value = freq;
       const g = c.createGain(); g.gain.value = 0;
       o.connect(g); g.connect(this.master);
@@ -99,6 +107,7 @@
     fail() { [0, 0.2].forEach((w, i) => this.beep([300, 200][i], 0.4, 'sawtooth', 0.08, w)); }
     thump(power) {
       const c = this.ctx; if (!c) return;
+      power = fin(power, 0.3);
       const s = c.createBufferSource(); s.buffer = this.noiseBuf;
       const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = 220;
       const g = c.createGain(); const t = c.currentTime;
@@ -112,7 +121,7 @@
       try {
         speechSynthesis.cancel();
         const u = new SpeechSynthesisUtterance(text.replace(/[⬅️➡️⬆️⬇️✅⚠️🛬🛫🚀🅿️🔄🌊⚙️🪽👉✋👀⏳⏩🛑]/gu, ''));
-        u.lang = 'ru-RU'; u.rate = 1.0; u.pitch = 1.05; u.volume = Math.min(1, (this.settings.volume ?? 0.7) * 1.3);
+        u.lang = 'ru-RU'; u.rate = 1.0; u.pitch = 1.05; u.volume = clamp(fin(this.settings.volume, 0.7) * 1.3, 0, 1);
         const vs = speechSynthesis.getVoices().filter((v) => v.lang && v.lang.toLowerCase().startsWith('ru'));
         if (vs.length) u.voice = vs.find((v) => /Milena|Милена|Google/i.test(v.name)) || vs[0];
         speechSynthesis.speak(u);
@@ -120,6 +129,7 @@
     }
     boom(big = 1) {
       const c = this.ctx; if (!c) return;
+      big = clamp(fin(big, 1), 0.05, 2);
       const t = c.currentTime;
       const s = c.createBufferSource(); s.buffer = this.noiseBuf; s.loop = true;
       const f = c.createBiquadFilter(); f.type = 'lowpass'; f.frequency.setValueAtTime(1800, t); f.frequency.exponentialRampToValueAtTime(90, t + 2.5);
@@ -137,7 +147,7 @@
       if (key && this.last[key] && now - this.last[key] < 2500) return;
       if (key) this.last[key] = now;
       const u = new SpeechSynthesisUtterance(text);
-      u.lang = lang; u.rate = rate; u.volume = Math.min(1, (this.settings.volume ?? 0.7) * 1.2);
+      u.lang = lang; u.rate = rate; u.volume = clamp(fin(this.settings.volume, 0.7) * 1.2, 0, 1);
       const vs = speechSynthesis.getVoices().filter((v) => v.lang.startsWith(lang.slice(0, 2)));
       if (vs.length) u.voice = vs.find((v) => /male|Daniel|Alex|Fred/i.test(v.name)) || vs[0];
       speechSynthesis.speak(u);

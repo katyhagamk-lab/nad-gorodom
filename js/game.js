@@ -184,13 +184,55 @@
 
   function usingPadAxis(gp, i) { return !!(gp && gp.axes && Math.abs(gp.axes[i]) > 0.08); }
 
+  /* Время видеокарты на кадр (EXT_disjoint_timer_query_webgl2): по нему подбирается масштаб отрисовки.
+     Результат приходит через 1–3 кадра; нет расширения — null (тогда масштаб подбирается по времени между кадрами). */
+  function gpuTimer(renderer) {
+    let gl = null, ext = null;
+    try { gl = renderer.getContext(); ext = renderer.capabilities.isWebGL2 ? gl.getExtension('EXT_disjoint_timer_query_webgl2') : null; } catch (e) { ext = null; }
+    if (!ext) return null;
+    const free = [], pend = [];
+    return {
+      ms: 0, n: 0, hist: new Float32Array(64), active: null, log: null,
+      last: 0, // время последнего замера: если замеры застряли, подбор масштаба на них не опирается
+      poll() {
+        // забираем готовые результаты каждый кадр (и когда новый замер не начат — иначе очередь застревает навсегда)
+        while (pend.length && gl.getQueryParameter(pend[0][0], gl.QUERY_RESULT_AVAILABLE)) {
+          const [q, t] = pend.shift();
+          if (!gl.getParameter(ext.GPU_DISJOINT_EXT)) {
+            const ms = gl.getQueryParameter(q, gl.QUERY_RESULT) / 1e6;
+            this.ms = ms; this.hist[this.n++ & 63] = ms; this.last = performance.now();
+            if (this.log) this.log.push([t, ms]);
+          }
+          free.push(q);
+        }
+        if (pend.length > 12) { for (const [q] of pend) gl.deleteQuery(q); pend.length = 0; } // потерянные замеры (сброс контекста и т.п.)
+      },
+      fresh() { return this.n > 8 && performance.now() - this.last < 1500; },
+      begin() { this.poll(); if (this.active || pend.length > 6) return; const q = free.pop() || gl.createQuery(); gl.beginQuery(ext.TIME_ELAPSED_EXT, q); this.active = q; this.t = performance.now(); },
+      end() {
+        if (!this.active) return;
+        gl.endQuery(ext.TIME_ELAPSED_EXT); pend.push([this.active, this.t]); this.active = null;
+        this.poll();
+      },
+      /* p-й процентиль последних k замеров */
+      pct(k, p) { k = Math.min(k, this.n, 64); if (!k) return 0; const a = []; for (let i = 1; i <= k; i++) a.push(this.hist[(this.n - i) & 63]); a.sort((x, y) => x - y); return a[Math.min(k - 1, Math.floor(k * p))]; },
+    };
+  }
+
   /* ---------- игра ---------- */
   class Game {
     constructor() {
       const canvas = $('#scene');
-      const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
+      // обратная глубина float32 (post.js, RZ) вместо логарифмической: та же точность до 140 км, но видеокарта снова отбрасывает
+      // закрытые пиксели до их расчёта — кадр города в разы дешевле. С ней сцена всегда рисуется в свою цель со своим MSAA,
+      // поэтому сглаживание холста не нужно (экономит ~190 МБ видеопамяти на Retina). logarithmicDepthBuffer оставлен:
+      // по нему шейдеры игры получают кусок, который пересчитывает глубину (у ангара и глобуса его нет).
+      const rz = !!(window.Post && Post.rzSupported && Post.rzSupported());
+      const renderer = new THREE.WebGLRenderer({ canvas, antialias: !rz, logarithmicDepthBuffer: true, powerPreference: 'high-performance' });
       renderer.outputEncoding = THREE.sRGBEncoding;
       this.renderer = renderer;
+      this.rz = rz && Post.installRZ(renderer);
+      this.gpuT = gpuTimer(renderer);
       // кинематографичная постобработка (js/post.js): перехватывает renderer.render для сцены мира; на low — выключена
       this.post = window.Post ? Post.create(renderer, this) : null;
       this.scene = new THREE.Scene();
@@ -272,6 +314,8 @@
       this.hintText = ''; this.warnText = '';
       this.ui.resetFlightUI();
       this.spokenStep = null; this.lastGuideText = null; this.guideNow = null;
+      // город вокруг точки старта — до показа: деревья, вывески, все шейдеры, загрузка в видеокарту (иначе рывки в первые секунды)
+      await this.prewarm();
       this.ui.showLoading(false);
       this.ui.showHUD(true);
       this.flying = true;
@@ -288,13 +332,33 @@
       this.last = performance.now();
     }
 
+    /* подготовка города к первому кадру за экраном загрузки (world.prewarm) */
+    async prewarm() {
+      try {
+        const ac = this.ac, w = this.world;
+        if (this.ui && this.ui.loading) this.ui.loading(1, 'Готовим первый кадр…');
+        this.camera.update(0.016, ac);
+        this.model.update(0, this.camera.mode === 'cockpit');
+        await w.prewarm(this.cam, ac, () => { if (this.world !== w) return; this.renderer.setClearColor(w.horizon || 0x88aacc); this.renderer.render(this.scene, this.cam); });
+      } catch (e) { console.warn('Подготовка города', e); }
+      this.dropOldMats();
+    }
+
+    dropOldMats() {
+      const a = this.oldMats; this.oldMats = null;
+      if (a) for (const m of a) { try { m.dispose(); } catch (e) { /* уже */ } }
+    }
+
     /* Загрузить город (если он ещё не загружен): новая сцена, свет, маркер цели. Бросает ошибку, если карта не загрузилась. */
     async loadWorld(city, progress) {
       if (!this.world || this.world.cityId !== city) {
-        if (this.world) { this.world.dispose(); this.world = null; }
+        // материалы старого города освобождаем только после подготовки нового: одинаковые шейдеры не собираются заново
+        if (this.world) { const keep = []; this.world.dispose(keep); this.world = null; this.oldMats = (this.oldMats || []).concat(keep); }
         this.scene = new THREE.Scene();
         this.scene.add(this.hemi); this.scene.add(this.sun); this.scene.add(this.sun.target);
         const w = new World(this.renderer, this.scene, city, this.settings);
+        // во время перелёта по глобусу строим мелкими порциями — глобус не дёргается; за экраном загрузки — крупнее (быстрее)
+        w.sliceMs = this.transit ? 10 : 40;
         await w.load(progress || (() => {}));
         this.world = w;
         this.buildTargetVisuals();
@@ -415,13 +479,8 @@
       const origin = this.cfg._origin || this.cfg;
       this.cfg = Object.assign({}, origin, { city: cityId, start: s, hours, to: null, arrive: null, _origin: origin, _from: from });
       this.arrivedAt = { city: cityId, from, end: rw, start: s };
-      // первый кадр нового города (загрузка текстур в видеокарту) рисуем заранее, пока экран ещё закрыт
-      try {
-        this.camera.update(0.016, ac);
-        this.world.update(0, this.cam, ac);
-        this.model.update(0, this.camera.mode === 'cockpit');
-        this.renderer.render(this.scene, this.cam);
-      } catch (e) { /* нарисуется в обычном кадре */ }
+      // первые кадры нового города (деревья вокруг, шейдеры, загрузка в видеокарту) готовим заранее, пока экран ещё закрыт
+      await this.prewarm();
       if (!opts.quiet) this.ui.showLoading(false);
       this.last = performance.now();
       this.flying = wasFlying;
@@ -767,8 +826,17 @@
     /* ---------- кадр ---------- */
     frame(t) {
       requestAnimationFrame((tt) => this.frame(tt));
+      // экран 90–144 Гц (ProMotion): рисуем через такт — ровные 60–72 кадра вместо неровных 70–100 (рывки заметнее, чем частота)
+      const raw = t - (this.rawLast || t); this.rawLast = t;
+      if (raw > 3 && raw < 40 && (!this.vsyncMs || raw < this.vsyncMs * 1.5)) this.vsyncMs = this.vsyncMs ? this.vsyncMs + (raw - this.vsyncMs) * 0.05 : raw;
+      const vs = this.vsyncMs || 16.7, k = Math.max(1, Math.round(16.7 / vs));
+      if (k > 1 && this.world && this.ac && t - this.last < k * vs - vs * 0.5) return;
+      this.pace = k * vs;
       let dt = (t - this.last) / 1000;
       this.last = t;
+      // метка кадра бывает раньше this.last = performance.now() после загрузки: dt ≤ 0 — этот кадр пропускаем
+      // (иначе управление и физика шагают назад во времени: рули «в упор», самолёт кувыркается, состояние в NaN)
+      if (!(dt > 0)) return;
       if (dt > 0.1) dt = 0.1;
       if (!this.world || !this.ac) return;
       const ac = this.ac;
@@ -801,6 +869,7 @@
         }
       }
       this.adaptQuality(dt);
+      if (this.gpuT) this.gpuT.begin();
       this.camera.update(dt, ac);
       this.world.update(dt, this.cam, ac);
       this.model.update(dt, this.camera.mode === 'cockpit');
@@ -816,6 +885,7 @@
       this.hemi.intensity = 1.0;
       this.renderer.setClearColor(this.world.horizon || 0x88aacc);
       this.renderer.render(this.scene, this.cam);
+      if (this.gpuT) this.gpuT.end();
       if (this.panel && this.camera.mode === 'cockpit') {
         this.panelAcc = (this.panelAcc || 0) + dt;
         if (this.panelAcc >= 1 / 32) { this.panel.dtLast = this.panelAcc; this.panel.draw(this.panelAcc); this.panelAcc = 0; }
@@ -848,20 +918,49 @@
       this.audio.sayRu(gd.text);
     }
 
-    /* если кадров мало — плавно уменьшаем разрешение, если много — возвращаем */
+    /* Плавность важнее разрешения. Масштаб отрисовки сцены (post.setScale: 0.55…1 от кадра, холст и интерфейс — в полном
+       разрешении) подбирается по времени видеокарты на кадр: держим ~12 мс (60 кадров с запасом на всплески).
+       Решение — раз в полсекунды по 90-му процентилю, а не по среднему: редкие тяжёлые кадры тоже учитываются.
+       Нет таймера видеокарты — смотрим, сколько кадров опоздало к своему такту экрана.
+       Без постобработки и без обратной глубины (старые видеокарты) — как раньше, плотностью пикселей холста. */
     adaptQuality(dt) {
       if (!this.flying || this.paused) return;
-      this.fpsAcc = (this.fpsAcc || 0) + dt; this.fpsN = (this.fpsN || 0) + 1;
-      this.fpsSq = (this.fpsSq || 0) + dt * dt;
-      if (this.fpsAcc < 1.5) return;
-      const fps = this.fpsN / this.fpsAcc;
-      const mean = this.fpsAcc / this.fpsN, sd = Math.sqrt(Math.max(0, this.fpsSq / this.fpsN - mean * mean));
-      this.fpsAcc = 0; this.fpsN = 0; this.fpsSq = 0;
+      const P = this.post, gt = this.gpuT, pace = this.pace || 16.7;
+      const A = this.aq || (this.aq = { t: 0, n: 0, late: 0, good: 0, cool: 0, s: 0 });
+      A.t += dt; A.n++;
+      if (dt * 1000 > pace * 1.35) A.late++;
+      if (A.t < 0.5) return;
+      const late = A.late / A.n, fps = A.n / A.t;
+      A.t = 0; A.n = 0; A.late = 0;
       this.fps = fps;
-      // ровные 30 кадров — это ограничение системы (батарея, энергосбережение), а не тормоза игры
-      const capped = Math.abs(fps - 30) < 2 && sd < 0.004;
-      if (capped && fps < 45) return;
+      A.cool = Math.max(0, A.cool - 0.5);
       const q = this.settings.quality;
+      const usePost = !!(P && P.setScale && (P.state.mode !== 'off' || (this.rz && !P.plainFailed)) && !P.failed);
+      if (usePost) {
+        const dpr = this.renderer.getPixelRatio();
+        const sMin = dpr >= 1.5 ? 0.55 : 0.7;
+        if (!A.s) A.s = q === 'high' && dpr >= 1.5 ? 0.85 : 1;
+        let s = A.s;
+        if (gt && gt.fresh()) {
+          // запас по видеокарте: 90-й процентиль ~13 мс из 16,7 (процессор и видеокарта работают внахлёст)
+          // 75-й процентиль — вниз (одиночные всплески не в счёт), медиана — вверх
+          const budget = Math.min(13.5, pace * 0.8), g = gt.pct(30, 0.75), m = gt.pct(30, 0.5);
+          if (g > budget * 1.06) { s *= Math.max(0.85, Math.min(0.97, Math.sqrt(budget / g))); A.good = 0; }
+          else if (m < budget * 0.72 && g < budget * 0.95 && late < 0.05) { if (++A.good >= 3) { s *= 1.05; A.good = 1; } }
+          else A.good = 0;
+        } else {
+          // без таймера: ровные 30 — это ограничение системы (батарея), а не тормоза игры
+          if (late > 0.2 && !(Math.abs(fps - 30) < 2)) { s *= 0.92; A.good = 0; A.cool = 6; }
+          else if (late === 0 && A.cool === 0) { if (++A.good >= 6) { s *= 1.04; A.good = 0; } }
+          else A.good = 0;
+        }
+        s = Math.max(sMin, Math.min(1, Math.round(s * 40) / 40));
+        A.s = s;
+        P.setScale(s);
+        return;
+      }
+      const capped = Math.abs(fps - 30) < 2 && late < 0.05;
+      if (capped && fps < 45) return;
       const maxPR = Math.min(window.devicePixelRatio || 1, q === 'high' ? 2 : q === 'medium' ? 1.25 : 0.85);
       let pr = this.renderer.getPixelRatio();
       if (fps < 45 && pr > 0.6) pr = Math.max(0.6, pr * 0.82);

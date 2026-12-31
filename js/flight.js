@@ -8,6 +8,7 @@
   const V3 = THREE.Vector3;
   const _a = new V3(), _b = new V3(), _c = new V3(), _d = new V3(), _e = new V3();
   const _qi = new THREE.Quaternion();
+  const _eul = new THREE.Euler();
   const UP = new V3(0, 1, 0);
 
   function liftCurve(a, CL0, CLa, aS, CLpost) {
@@ -56,9 +57,13 @@
       this.reset({});
     }
 
-    /* opts: {x, z, y, heading(°, истинный), speed(м/с), onGround, engineOn, flaps, gearDown, pitch(°)} */
+    /* opts: {x, z, y, heading(°, истинный), speed(м/с, истинная), onGround, engineOn, flaps, gearDown, pitch(°), gamma(°)}
+       В воздухе самолёт ставится сбалансированным: траектория горизонтальна (или gamma), угол атаки и триммер — для этой
+       скорости, двигатели уже на заданном газе. pitch в воздухе используется, только если балансировка невозможна (скорость ~0). */
     reset(o) {
       const d = this.def;
+      this.magVar = o.magVar || 0;
+      this.elev = o.elev || 0;
       this.p.set(o.x || 0, 0, o.z || 0);
       const hdg = (o.heading || 0) * DEG;
       const pitch = (o.pitch ?? (o.onGround ? this.groundPitch() : 1)) * DEG;
@@ -130,9 +135,121 @@
       this.nav = { freq: 0, ils: null, locDev: 0, gsDev: 0, locValid: false, gsValid: false, dme: 0, course: 0 };
       this.warn = {};
       this.stats = { maxBank: 0, maxAlpha: 0, overspeedT: 0, airTime: 0 };
-      this.magVar = o.magVar || 0;
-      this.elev = o.elev || 0;
+      this.prevV = null;      // перегрузка считается от скорости прошлого шага: после переноса — заново
+      this.sinceReset = 0;    // первые кадры после старта идут мелкими шагами (см. step)
+      this.nanRecoveries = 0;
+      this.rho = isaDensity(this.p.y + this.elev);
+      if (!o.onGround && (o.speed || 0) > 10) {
+        const gamma = (o.gamma || 0) * DEG;
+        if (on) this.spoolEngines();
+        this.trimAirborne(o.speed, gamma, hdg, o.trim === undefined);
+        this.fbw.gammaHold = gamma; this.assist.gammaHold = gamma;
+        this.ap.spd = Math.round(this.ias * KT) || d.v.cruise;
+      }
+      this.tasNow = undefined;
       this.updateDerived(0);
+      this.saveGood();
+    }
+
+    /* двигатели в воздухе сразу на заданном газе (иначе первые секунды — малый газ и провал скорости) */
+    spoolEngines() {
+      const sigma = isaDensity(this.p.y + this.elev) / 1.225;
+      const nEv = this.events.length;
+      this.tas = this.v.length();
+      for (let i = 0; i < this.engines.length; i++) {
+        const e = this.engines[i];
+        if (!e.running) continue;
+        // большой шаг: все сглаживания (обороты, температура, давление масла) сразу приходят к установившимся значениям
+        if (this.def.kind === 'prop') this.pistonEngine(e, this.ctrl.throttle, 30, sigma);
+        else this.jetEngine(e, this.ctrl.throttle, 30, sigma, i);
+      }
+      this.events.length = nEv;
+    }
+
+    /* Балансировка в воздухе: угол атаки, при котором подъёмная сила (с тягой) держит траекторию, и триммер,
+       при котором момент тангажа равен нулю при нейтральном руле. Считается той же моделью сил, что и полёт. */
+    trimAirborne(V, gamma, hdg, setTrim) {
+      const d = this.def, m = this.mass;
+      const F = _a, T = _b;
+      const keepNoise = this.dropNoise;
+      const sh = Math.sin(hdg), ch = Math.cos(hdg), sg = Math.sin(gamma), cg = Math.cos(gamma);
+      const nx = -sg * sh, ny = cg, nz = sg * ch; // перпендикуляр к траектории, вверх
+      this.w.set(0, 0, 0);
+      this.surf.e = 0; this.surf.a = 0; this.surf.r = 0;
+      this.v.set(sh * cg, sg, -ch * cg).multiplyScalar(V);
+      const at = (alpha) => {
+        this.q.setFromEuler(_eul.set(gamma + alpha, -hdg, 0, 'YXZ'));
+        F.set(0, -m * G0, 0); T.set(0, 0, 0);
+        this.thrust(F, T);
+        this.aero(F, T, null);
+        return F.x * nx + F.y * ny + F.z * nz;
+      };
+      const aS = (d.alphaStall + this.flapState().dAlpha) * DEG;
+      let lo = -6 * DEG, hi = aS - 1.5 * DEG, alpha;
+      if (at(hi) <= 0) alpha = hi;          // слишком медленно для горизонтального полёта: максимум подъёмной силы без сваливания
+      else if (at(lo) >= 0) alpha = lo;
+      else {
+        for (let i = 0; i < 40; i++) { const mid = 0.5 * (lo + hi); if (at(mid) > 0) hi = mid; else lo = mid; }
+        alpha = 0.5 * (lo + hi);
+      }
+      if (setTrim) {
+        const tr0 = this.ctrl.trim;
+        this.ctrl.trim = 0;
+        at(alpha);
+        const qd = 0.5 * (this.rho || 1.225) * V * V;
+        const dM = qd * d.S * d.c * d.CmTrim;
+        this.ctrl.trim = dM > 1e-6 ? clamp(-T.x / dM, -1, 1) : tr0;
+      }
+      at(alpha);
+      this.dropNoise = keepNoise;
+      this.v.set(sh * cg, sg, -ch * cg).multiplyScalar(V);
+      this.w.set(0, 0, 0);
+      this.tas = V;
+      this.ias = V * Math.sqrt((this.rho || 1.225) / 1.225);
+    }
+
+    /* ---------- защита от «взрыва» состояния ---------- */
+    stateOk() {
+      const p = this.p, v = this.v, q = this.q, w = this.w;
+      const ok = Number.isFinite(p.x + p.y + p.z + v.x + v.y + v.z + q.x + q.y + q.z + q.w + w.x + w.y + w.z + this.gload + this.surf.e + this.surf.a + this.surf.r + this.ctrl.trim);
+      // угловая скорость больше 20 рад/с (~1100°/с) и скорость больше 2000 м/с — это уже не полёт, а сбой расчёта
+      return ok && w.x * w.x + w.y * w.y + w.z * w.z < 400 && v.x * v.x + v.y * v.y + v.z * v.z < 4e6;
+    }
+    saveGood() {
+      const g = this._good || (this._good = { p: new V3(), v: new V3(), q: new THREE.Quaternion(), w: new V3(), trim: 0, gload: 1 });
+      g.p.copy(this.p); g.v.copy(this.v); g.q.copy(this.q); g.w.copy(this.w); g.trim = this.ctrl.trim; g.gload = this.gload;
+    }
+    /* вернуть последнее исправное состояние: без вращения, рули нейтрально, регуляторы с нуля */
+    recover(nEvents, wasCrashed, wasDitched) {
+      const g = this._good;
+      if (g) { this.p.copy(g.p); this.v.copy(g.v); this.q.copy(g.q); this.ctrl.trim = Number.isFinite(g.trim) ? g.trim : 0; }
+      if (!Number.isFinite(this.p.x + this.p.y + this.p.z)) this.p.set(0, 500, 0);
+      if (!Number.isFinite(this.v.x + this.v.y + this.v.z) || this.v.lengthSq() > 4e6) this.v.set(0, 0, -60);
+      if (!Number.isFinite(this.q.x + this.q.y + this.q.z + this.q.w)) this.q.set(0, 0, 0, 1);
+      this.q.normalize();
+      this.w.set(0, 0, 0);
+      this.surf.e = 0; this.surf.a = 0; this.surf.r = 0;
+      this.fbw.pitchPID.reset(); this.fbw.rollPID.reset();
+      this.apPID.pitch.reset(); this.apPID.roll.reset(); this.apPID.athr.reset();
+      this.gload = 1; this.slip = 0; this.turnRate = 0; this.prevV = null;
+      this.tasNow = undefined; this.dropNoise = 0;
+      // события и авария, появившиеся из-за сбоя, не считаются
+      this.events.length = Math.min(this.events.length, nEvents);
+      if (!wasCrashed) this.crashed = null;
+      if (!wasDitched) this.ditched = null;
+      this.touchdown = null; this.touchdownHandled = false;
+      this.nanRecoveries++;
+      this.updateDerived(0);
+      if (!this.recoverWarned) { this.recoverWarned = true; console.warn('Физика: сбой расчёта, восстановлено прошлое состояние'); }
+    }
+
+    /* входы управления: только конечные числа в допустимых пределах */
+    sanitizeControls() {
+      const c = this.ctrl;
+      const f = (v, lo, hi, def) => (Number.isFinite(v) ? (v < lo ? lo : v > hi ? hi : v) : def);
+      c.pitch = f(c.pitch, -1, 1, 0); c.roll = f(c.roll, -1, 1, 0); c.yaw = f(c.yaw, -1, 1, 0); c.tiller = f(c.tiller || 0, -1, 1, 0);
+      c.throttle = f(c.throttle, 0, 1, 0); if (c.throttle2 !== null) c.throttle2 = f(c.throttle2, 0, 1, c.throttle);
+      c.trim = f(c.trim, -1, 1, this._good && Number.isFinite(this._good.trim) ? this._good.trim : 0); c.brakes = f(c.brakes, 0, 1, 0); c.mixture = f(c.mixture, 0, 1, 1); c.spoilers = f(c.spoilers, 0, 1, 0);
     }
 
     groundPitch() {
@@ -163,21 +280,39 @@
     /* ---------- главный шаг ---------- */
     step(dt, env) {
       if (this.crashed || this.ditched) return;
+      // шаг времени: отрицательный, нулевой или NaN (метка кадра раньше конца загрузки) — пропуск;
+      // в первую секунду после старта не больше 1/30 с, потом не больше 0,1 с (длинный кадр после загрузки не «пинает» самолёт)
+      if (!(dt > 0)) return;
+      dt = Math.min(dt, this.sinceReset < 1 ? 1 / 30 : 0.1);
+      this.sinceReset += dt;
       if (env) this.groundH = env.groundH || 0;
-      const sub = Math.max(1, Math.ceil(dt / (1 / 240)));
-      const h = dt / sub;
-      this.controlLaws(dt, env);
-      this.systems(dt, env);
-      for (let i = 0; i < sub; i++) {
-        this.integrate(h, env);
-        if (this.crashed || this.ditched) break;
+      this.sanitizeControls();
+      if (this.stateOk()) this.saveGood();
+      const nEv = this.events.length;
+      // длинный кадр (рывок, 30 кадров/с) делится на куски не длиннее ~1/45 с: автоматика (FBW, автопилот) работает
+      // почти с той же частотой, что и при 60 кадрах, и не раскачивает самолёт. При 45–60 кадрах/с — один кусок, как раньше.
+      const nCtl = Math.max(1, Math.ceil(dt / 0.0225));
+      const hc = dt / nCtl;
+      const sub = Math.max(1, Math.ceil(hc / (1 / 240)));
+      const h = hc / sub;
+      for (let k = 0; k < nCtl; k++) {
+        if (k > 0) this.updateDerived(hc);
+        this.controlLaws(hc, env);
+        this.systems(hc, env);
+        for (let i = 0; i < sub; i++) {
+          this.integrate(h, env);
+          if (this.crashed || this.ditched) break;
+        }
+        if (this.crashed || this.ditched || !this.stateOk()) break;
       }
+      if (!this.stateOk()) { this.recover(nEv, false, false); return; }
       // здания — один раз за кадр
       if (!this.crashed && !this.ditched && env && env.buildingHit) {
         const hit = env.buildingHit(this);
         if (hit) this.crash('Столкновение со зданием' + (hit.name ? ': ' + hit.name : ''));
       }
-      this.updateDerived(dt);
+      this.updateDerived(hc);
+      if (!this.stateOk()) { this.recover(nEv, false, false); return; }
       this.checkLimits(dt, env);
       this.time += dt;
     }
@@ -303,7 +438,7 @@
         total += e.thrust;
         F.addScaledVector(fwd, e.thrust);
         if (d.kind === 'jet') {
-          const x = i === 0 ? -5.75 : 5.75;
+          const x = this.engines.length === 1 ? 0 : (i === 0 ? -5.75 : 5.75); // один двигатель — на оси, без разворачивающего момента
           // момент от тяги смещённого двигателя: r × F, F = (0,0,-t)
           T.y += x * e.thrust;        // r × F: при отказе одного двигателя нос уводит в его сторону
           T.x += 0.6 * e.thrust;      // двигатели под крылом немного поднимают нос
